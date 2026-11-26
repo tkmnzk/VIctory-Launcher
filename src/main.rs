@@ -307,18 +307,19 @@ fn write_config(l: &Logger, install: &Path, game: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn exe_for(install: &Path, cpu: bool) -> PathBuf {
+fn exe_for(install: &Path, diag: bool) -> PathBuf {
     install
         .join("target")
-        .join(if cpu { "diag" } else { "release" })
+        .join(if diag { "diag" } else { "release" })
         .join("victory.exe")
 }
 
-/// CPU rendering lives in the diagnostics build, so that's what gets built when it's ticked.
-fn build(l: &Logger, install: &Path, cpu: bool) -> Result<PathBuf, String> {
-    let exe = exe_for(install, cpu);
-    if cpu {
-        l.log("== Building DIAGNOSTICS profile (needed for CPU rendering). First build is slow ==");
+/// CPU rendering and the debug options live in the diagnostics build, so that's what gets
+/// built when any of them is on.
+fn build(l: &Logger, install: &Path, diag: bool) -> Result<PathBuf, String> {
+    let exe = exe_for(install, diag);
+    if diag {
+        l.log("== Building DIAGNOSTICS profile (needed for CPU rendering / debug options). First build is slow ==");
         if !run(l, "cargo", &["build", "--profile", "diag", "-p", "victory", "--features", "diagnostics"], Some(install), &[]) {
             return Err("cargo build (diag) failed. Read the log.".into());
         }
@@ -458,7 +459,7 @@ fn install_all(
     l: &Logger,
     install: &Path,
     game: &Path,
-    cpu: bool,
+    diag: bool,
     series_s: bool,
     fx: &str,
 ) -> Result<(), String> {
@@ -466,7 +467,7 @@ fn install_all(
     fetch_repo(l, install)?;
     let _ = run(l, "cargo", &["xtask", "install-hooks"], Some(install), &[]); // non-fatal
     write_config(l, install, game)?;
-    build(l, install, cpu)?;
+    build(l, install, diag)?;
     if series_s && fx_is_managed(fx) {
         match ensure_fidelityfx(l, true) {
             Ok(p) => l.fx_dir(p),
@@ -478,40 +479,96 @@ fn install_all(
     Ok(())
 }
 
-fn launch(
-    l: &Logger,
-    install: &Path,
-    game: &Path,
-    title_exe: &Path,
+#[derive(Clone)]
+struct RunOpts {
     cpu: bool,
+    diag: bool,
     series_s: bool,
-    fidelityfx_dir: &str,
-) -> Result<(), String> {
+    fx: String,
+    envs: Vec<(String, String)>,
+    unimpl: u8, // 0 = default, 1 = trap, 2 = zero
+    strict: bool,
+    title_args: String,
+}
+
+/// Splits a command line into arguments (spaces separate, "double quotes" group).
+fn split_args(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    let mut any = false;
+    for ch in s.chars() {
+        match ch {
+            '"' => {
+                quoted = !quoted;
+                any = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if any || !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                    any = false;
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if any || !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn launch(l: &Logger, install: &Path, game: &Path, title_exe: &Path, o: &RunOpts) -> Result<(), String> {
     if !title_exe.exists() {
         return Err("Pick the game's .exe first (the title exe inside your dump).".into());
     }
     refresh_paths();
     write_config(l, install, game)?; // keep config in sync with the GUI
-    let mut exe = exe_for(install, cpu);
+    let mut exe = exe_for(install, o.diag);
     if !exe.exists() {
         l.log("Needed build doesn't exist yet, building it first...");
-        exe = build(l, install, cpu)?;
+        exe = build(l, install, o.diag)?;
     }
     l.log(format!(
-        "== Launching as Xbox {} ({}) ==",
-        if series_s { "Series S" } else { "Series X" },
-        if cpu { "CPU/WARP rendering" } else { "GPU rendering" }
+        "== Launching as Xbox {} ({}{}) ==",
+        if o.series_s { "Series S" } else { "Series X" },
+        if o.cpu { "CPU/WARP rendering" } else { "GPU rendering" },
+        if o.diag { ", diagnostics build" } else { "" }
     ));
     let mut c = Command::new(&exe);
     c.arg("run")
         .arg(title_exe)
         .arg("--execute")
         .arg("--console")
-        .arg(if series_s { "series-s" } else { "series-x" })
+        .arg(if o.series_s { "series-s" } else { "series-x" })
         .current_dir(install);
+    match o.unimpl {
+        1 => {
+            c.arg("--unimplemented").arg("trap");
+        }
+        2 => {
+            c.arg("--unimplemented").arg("zero");
+        }
+        _ => {}
+    }
+    if o.strict {
+        c.arg("--strict");
+    }
+    let extra = split_args(&o.title_args);
+    if !extra.is_empty() {
+        c.arg("--");
+        c.args(&extra);
+    }
+    if o.cpu {
+        c.env("VICTORY_D3D12_WARP", "1");
+    }
+    for (k, v) in &o.envs {
+        c.env(k, v);
+        l.log(format!("{k}={v}"));
+    }
     // Series S mode: upscale with the PC build of AMD FidelityFX (auto-downloaded if needed).
-    if series_s {
-        let mut fx = fidelityfx_dir.trim().to_string();
+    if o.series_s {
+        let mut fx = o.fx.trim().to_string();
         let have = !fx.is_empty() && Path::new(&fx).join("amd_fidelityfx_upscaler_dx12.dll").exists();
         if !have && fx_is_managed(&fx) {
             match ensure_fidelityfx(l, false) {
@@ -541,22 +598,48 @@ fn launch(
     Ok(())
 }
 
-fn recompile(l: &Logger, install: &Path, game: &Path, cpu: bool) -> Result<(), String> {
-    let exe = exe_for(install, cpu);
-    if !exe.exists() {
-        return Err("Not built yet. Run Install first.".into());
+/// The files VIctory's README feeds to `translate`: shader pack, the title exe, and two DLLs.
+fn translate_paths(game: &Path, exe: &Path) -> Vec<String> {
+    let cands = [
+        game.join("shaders.rpf"),
+        exe.to_path_buf(),
+        game.join("XboxBvhBuilder.dll"),
+        game.join("amd_fidelityfx_upscaler_xbox.dll"),
+    ];
+    let v: Vec<String> = cands.iter().filter(|p| p.is_file()).map(|p| p.to_string_lossy().to_string()).collect();
+    if v.is_empty() {
+        vec![game.to_string_lossy().to_string()]
+    } else {
+        v
     }
-    write_config(l, install, game)?;
-    l.log("== Census (missing stuff check) ==");
-    let e = exe.to_string_lossy().to_string();
-    let g = game.to_string_lossy().to_string();
-    run(l, &e, &["census", &g, "--missing"], Some(install), &[]);
-    l.log("== Recompiling shaders (translate) ==");
-    if !run(l, &e, &["translate", &g], Some(install), &[]) {
-        return Err("translate failed or partly failed. See log.".into());
-    }
-    Ok(())
 }
+
+/// Runs one `victory <args>` command and streams its output into the log.
+fn run_tool(l: &Logger, install: &Path, game: &Path, diag: bool, args: Vec<String>, log_env: &str) -> Result<(), String> {
+    refresh_paths();
+    let mut exe = exe_for(install, diag);
+    if !exe.exists() {
+        let alt = exe_for(install, !diag);
+        if alt.exists() {
+            exe = alt; // any build can run the tools
+        } else {
+            return Err("Not built yet. Run Install / Update first.".into());
+        }
+    }
+    if !game.as_os_str().is_empty() {
+        write_config(l, install, game)?;
+    }
+    l.log(format!("== victory {} ==", args.join(" ")));
+    let e = exe.to_string_lossy().to_string();
+    let a: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let envs: Vec<(&str, &str)> = if log_env.trim().is_empty() { vec![] } else { vec![("VICTORY_LOG", log_env.trim())] };
+    if run(l, &e, &a, Some(install), &envs) {
+        Ok(())
+    } else {
+        Err("the command reported an error. See the log.".into())
+    }
+}
+
 
 // ---------- launcher self-update (GitHub releases) ----------
 
@@ -594,7 +677,23 @@ fn json_str_after(text: &str, key: &str, from: usize) -> Option<(String, usize)>
     None
 }
 
+/// Accepts "owner/repo" or a full github.com URL and returns "owner/repo".
+fn repo_slug(s: &str) -> String {
+    let mut t = s.trim().trim_end_matches('/');
+    for p in ["https://www.github.com/", "https://github.com/", "http://github.com/", "www.github.com/", "github.com/"] {
+        if let Some(r) = t.strip_prefix(p) {
+            t = r;
+            break;
+        }
+    }
+    t.trim_end_matches(".git").trim_matches('/').to_string()
+}
+
 fn latest_release(repo: &str) -> Option<(String, String)> {
+    let repo = repo_slug(repo);
+    if !repo.contains('/') {
+        return None;
+    }
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
     let mut c = Command::new("curl.exe");
     c.args([
@@ -945,14 +1044,90 @@ const ORANGE: Color32 = Color32::from_rgb(255, 160, 70);
 const PURPLE: Color32 = Color32::from_rgb(120, 60, 200);
 const TEXT: Color32 = Color32::from_rgb(248, 238, 255);
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Job {
     Install,
     Launch,
     Recompile,
     CheckUpdates,
     Fidelity,
+    Tool(Vec<String>),
 }
+
+#[derive(Clone, Copy)]
+enum ToolKind {
+    Config,
+    Census,
+    ShaderInfo,
+    Inspect,
+    Translate,
+    LibExports,
+}
+
+#[derive(Clone, Default)]
+struct Tools {
+    census_missing: bool,
+    census_strict: bool,
+    si_verbose: bool,
+    si_disasm: bool,
+    si_effects: bool,
+    in_imports: bool,
+    in_exports: bool,
+    tr_validate: bool,
+    tr_list: bool,
+    tr_cache: bool,
+    tr_pipelines: bool,
+    tr_jobs: String,
+    lib: String,
+    lib_list: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum DK {
+    Flag,
+    Text,
+    Dir,
+    File,
+}
+
+struct Dbg {
+    env: &'static str,
+    kind: DK,
+    group: &'static str,
+    hint: &'static str,
+    help: &'static str,
+    diag: bool, // only exists in the diagnostics build
+}
+
+/// Every switch from the "Debugging" table of VIctory's README (VICTORY_D3D12_WARP is the
+/// CPU rendering checkbox), plus VICTORY_WINDOW_MAX.
+const DBG: &[Dbg] = &[
+    Dbg { env: "VICTORY_LOG", kind: DK::Text, group: "Logging & inspection", hint: "victory_loader=trace,info", help: "Debug and trace output. Format: target=level,... (for example victory_loader=trace,info).", diag: true },
+    Dbg { env: "VICTORY_STACKS", kind: DK::Text, group: "Logging & inspection", hint: "20,60", help: "Logs every thread's stack at those seconds.", diag: true },
+    Dbg { env: "VICTORY_WATCH", kind: DK::Text, group: "Logging & inspection", hint: "<rva>,<rva>", help: "Logs a title u32 whenever it changes.", diag: true },
+    Dbg { env: "VICTORY_POKE", kind: DK::Text, group: "Logging & inspection", hint: "<rva>:<byte>,...", help: "Writes a title byte twice a second (a hang watchdog's tick, say).", diag: true },
+    Dbg { env: "VICTORY_KEYS", kind: DK::Text, group: "Logging & inspection", hint: "30:Enter,35:X", help: "Presses keys at those seconds, focused or not.", diag: true },
+    Dbg { env: "VICTORY_CRASH_BREAKPOINTS", kind: DK::Flag, group: "Logging & inspection", hint: "", help: "Appends first-chance breakpoints to crashes.log, including ones a handler may recover from.", diag: true },
+    Dbg { env: "VICTORY_CRASH_SAVE", kind: DK::Text, group: "Logging & inspection", hint: "<rva>:<len>,...", help: "Saves title memory to the cache folder on a crash.", diag: true },
+    Dbg { env: "VICTORY_CAPTURE", kind: DK::Dir, group: "Capture & dumps", hint: "folder for frames", help: "Saves presented frames (powers of two, or the frame list below).", diag: true },
+    Dbg { env: "VICTORY_CAPTURE_FRAMES", kind: DK::Text, group: "Capture & dumps", hint: "frame list", help: "Which frames to capture instead of powers of two.", diag: true },
+    Dbg { env: "VICTORY_DUMP_TARGETS", kind: DK::Flag, group: "Capture & dumps", hint: "", help: "With the capture options: also saves every render target of those frames.", diag: true },
+    Dbg { env: "VICTORY_CAPTURE_WORLD", kind: DK::Text, group: "Capture & dumps", hint: "offset list", help: "With capture: also saves the frames at these offsets from the first frame that ran 500 draws (the world's first; its number depends on how fast the title loaded).", diag: true },
+    Dbg { env: "VICTORY_DUMP_WRITERS", kind: DK::Text, group: "Capture & dumps", hint: "<shader hash>,...", help: "With the capture options: also the textures a pipeline containing a listed shader hash writes (the first frame it runs), and a log line for its buffers.", diag: true },
+    Dbg { env: "VICTORY_PEEK", kind: DK::Text, group: "Capture & dumps", hint: "<hex address>[:<bytes>],...", help: "In listed frames, logs those bytes of title memory after each submission. Listed frames also log small targets, table view words, small buffers a draw reads, and 1D/3D textures a dispatch writes.", diag: true },
+    Dbg { env: "VICTORY_D3D12_DEBUG", kind: DK::Flag, group: "GPU / D3D12", hint: "", help: "Host D3D12 debug layer.", diag: true },
+    Dbg { env: "VICTORY_D3D12_GBV", kind: DK::Flag, group: "GPU / D3D12", hint: "", help: "With the debug layer: GPU-based validation (bad descriptor use is reported, not faulted; slow).", diag: true },
+    Dbg { env: "VICTORY_D3D12_DRED", kind: DK::Flag, group: "GPU / D3D12", hint: "", help: "On a GPU failure, logs the allocation hit and the commands in flight.", diag: true },
+    Dbg { env: "VICTORY_GPU_TIMING", kind: DK::Flag, group: "GPU / D3D12", hint: "", help: "Used with VICTORY_SKIP_PIPELINES: each list of a submission is run and timed on its own (slow). Slow lists are logged with their slowest commands, and a device removal names the list it happened in.", diag: true },
+    Dbg { env: "VICTORY_SKIP_PIPELINES", kind: DK::Text, group: "GPU / D3D12", hint: "<16-digit shader hash>,...", help: "Skips host pipeline creation and omits draws and dispatches (indirect ones too) when the pipeline contains a listed shader hash.", diag: true },
+    Dbg { env: "VICTORY_TRACE_SHADERS", kind: DK::Text, group: "GPU / D3D12", hint: "<shader hash>,...", help: "With DRED: every draw and dispatch of a listed shader is logged with what it binds (the first 500, all of them in capture frames).", diag: true },
+    Dbg { env: "VICTORY_PIPELINE_LOG", kind: DK::File, group: "Pipelines & shaders", hint: "log file", help: "A line per title pipeline created (key, shaders, state), first used, and made or loaded. translate --cache --pipelines writes the last kind too.", diag: true },
+    Dbg { env: "VICTORY_PREBUILD_KEYS", kind: DK::File, group: "Pipelines & shaders", hint: "output file", help: "translate --cache --pipelines makes nothing and lists each pack record's key, shaders and state (or why it is skipped).", diag: true },
+    Dbg { env: "VICTORY_SHADER_LOOP_LIMIT", kind: DK::Text, group: "Pipelines & shaders", hint: "n", help: "Translated shader loops stop after n iterations per lane instead of 2^20 (they get their own shader cache entries). If a lower n makes world frames much faster, loops hitting the limit are what makes them slow.", diag: true },
+    Dbg { env: "VICTORY_AUDIO_CAPTURE", kind: DK::File, group: "Audio", hint: "output .wav", help: "Records what the title plays (our process only).", diag: true },
+    Dbg { env: "VICTORY_XMA_DUMP", kind: DK::Dir, group: "Audio", hint: "folder", help: "Saves the first 32 XMA voices' context and input.", diag: true },
+    Dbg { env: "VICTORY_WINDOW_MAX", kind: DK::Text, group: "Window", hint: "1920x1080", help: "Limits the title's top-level window to that bounding box. It scales the displayed image only; the console render resolution doesn't change. Works in any build.", diag: false },
+];
 
 struct App {
     install_dir: String,
@@ -974,6 +1149,12 @@ struct App {
     had_settings_file: bool,
     detect: Detect,
     pad: Pad,
+    dbg: Vec<String>,
+    dbg_force_diag: bool,
+    unimpl: u8,
+    strict: bool,
+    title_args: String,
+    tools: Tools,
 }
 
 /// First-launch "is this your game?" flow.
@@ -1122,6 +1303,12 @@ impl App {
             had_settings_file: false,
             detect: Detect::Idle,
             pad: Pad::new(),
+            dbg: vec![String::new(); DBG.len()],
+            dbg_force_diag: false,
+            unimpl: 0,
+            strict: false,
+            title_args: String::new(),
+            tools: Tools::default(),
         };
         app.load_settings();
 
@@ -1174,7 +1361,7 @@ impl App {
     }
 
     fn settings_string(&self) -> String {
-        format!(
+        let mut out = format!(
             "game_dir={}\ntitle_exe={}\ninstall_dir={}\ncpu_render={}\nconsole={}\nfidelityfx_dir={}\n",
             self.game_dir,
             self.title_exe,
@@ -1182,7 +1369,17 @@ impl App {
             self.cpu_render,
             if self.console_s { "series-s" } else { "series-x" },
             self.fidelityfx_dir
-        )
+        );
+        out.push_str(&format!(
+            "force_diag={}\nunimpl={}\nstrict={}\ntitle_args={}\n",
+            self.dbg_force_diag, self.unimpl, self.strict, self.title_args
+        ));
+        for (d, v) in DBG.iter().zip(&self.dbg) {
+            if !v.is_empty() {
+                out.push_str(&format!("dbg.{}={}\n", d.env, v));
+            }
+        }
+        out
     }
 
     fn save_settings(&self, snap: &str) {
@@ -1209,6 +1406,15 @@ impl App {
                         "cpu_render" => self.cpu_render = v != "false",
                         "console" => self.console_s = v == "series-s",
                         "fidelityfx_dir" => self.fidelityfx_dir = v.to_string(),
+                        "force_diag" => self.dbg_force_diag = v == "true",
+                        "unimpl" => self.unimpl = v.parse().unwrap_or(0).min(2),
+                        "strict" => self.strict = v == "true",
+                        "title_args" => self.title_args = v.to_string(),
+                        _ if k.starts_with("dbg.") => {
+                            if let Some(i) = DBG.iter().position(|d| d.env == &k[4..]) {
+                                self.dbg[i] = v.to_string();
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -1250,7 +1456,7 @@ impl App {
     }
 
     fn start(&mut self, ctx: &egui::Context, job: Job) {
-        if !matches!(job, Job::CheckUpdates | Job::Fidelity) && self.game_dir.trim().is_empty() {
+        if !matches!(job, Job::CheckUpdates | Job::Fidelity | Job::Tool(_)) && self.game_dir.trim().is_empty() {
             self.log.push("[!] Select your game directory first.".into());
             return;
         }
@@ -1260,16 +1466,22 @@ impl App {
         let install = PathBuf::from(self.install_dir.trim());
         let game = PathBuf::from(self.game_dir.trim());
         let title = PathBuf::from(self.title_exe.trim());
-        let cpu = self.cpu_render;
-        let series_s = self.console_s;
-        let fx = self.fidelityfx_dir.trim().to_string();
+        let diag = self.need_diag();
+        let opts = self.run_opts();
+        let log_env = self.dbg_value("VICTORY_LOG");
         thread::spawn(move || {
             let r = match job {
-                Job::Install => install_all(&l, &install, &game, cpu, series_s, &fx),
-                Job::Launch => launch(&l, &install, &game, &title, cpu, series_s, &fx),
-                Job::Recompile => recompile(&l, &install, &game, cpu),
+                Job::Install => install_all(&l, &install, &game, diag, opts.series_s, &opts.fx),
+                Job::Launch => launch(&l, &install, &game, &title, &opts),
+                Job::Recompile => {
+                    // The README's recipe: translate every shader into the cache, then the pipelines.
+                    let mut a = vec!["translate".to_string(), "--cache".to_string(), "--pipelines".to_string()];
+                    a.extend(translate_paths(&game, &title));
+                    run_tool(&l, &install, &game, diag, a, &log_env)
+                }
                 Job::CheckUpdates => check_updates(&l, &install),
                 Job::Fidelity => ensure_fidelityfx(&l, true).map(|p| l.fx_dir(p)),
+                Job::Tool(a) => run_tool(&l, &install, &game, diag, a, &log_env),
             };
             match r {
                 Ok(()) => l.done(true),
@@ -1279,6 +1491,312 @@ impl App {
                 }
             }
         });
+    }
+}
+
+impl App {
+    /// Whether the diagnostics build is needed: CPU rendering, a forced toggle, or any option
+    /// that only exists in that build.
+    fn need_diag(&self) -> bool {
+        self.cpu_render
+            || self.dbg_force_diag
+            || DBG.iter().zip(&self.dbg).any(|(d, v)| d.diag && !v.trim().is_empty())
+    }
+
+    fn dbg_value(&self, env: &str) -> String {
+        DBG.iter()
+            .position(|d| d.env == env)
+            .map(|i| self.dbg[i].trim().to_string())
+            .unwrap_or_default()
+    }
+
+    fn debug_envs(&self) -> Vec<(String, String)> {
+        DBG.iter()
+            .zip(&self.dbg)
+            .filter(|(_, v)| !v.trim().is_empty())
+            .map(|(d, v)| {
+                let val = if d.kind == DK::Flag { "1".to_string() } else { v.trim().to_string() };
+                (d.env.to_string(), val)
+            })
+            .collect()
+    }
+
+    fn run_opts(&self) -> RunOpts {
+        RunOpts {
+            cpu: self.cpu_render,
+            diag: self.need_diag(),
+            series_s: self.console_s,
+            fx: self.fidelityfx_dir.trim().to_string(),
+            envs: self.debug_envs(),
+            unimpl: self.unimpl,
+            strict: self.strict,
+            title_args: self.title_args.clone(),
+        }
+    }
+
+    /// Builds the `victory ...` argument list for one of the tool buttons.
+    fn tool_args(&mut self, k: ToolKind) -> Option<Vec<String>> {
+        let t = self.tools.clone();
+        let game = PathBuf::from(self.game_dir.trim());
+        let exe = PathBuf::from(self.title_exe.trim());
+        let g = game.to_string_lossy().to_string();
+        let needs_game = !matches!(k, ToolKind::LibExports);
+        if needs_game && g.is_empty() {
+            self.log.push("[!] Select your game directory first.".into());
+            return None;
+        }
+        let mut a: Vec<String>;
+        match k {
+            ToolKind::Config => a = vec!["config".into()],
+            ToolKind::Census => {
+                a = vec!["census".into(), g];
+                if t.census_missing {
+                    a.push("--missing".into());
+                }
+                if t.census_strict {
+                    a.push("--strict".into());
+                }
+            }
+            ToolKind::ShaderInfo => {
+                a = vec!["shader-info".into()];
+                a.extend(translate_paths(&game, &exe));
+                if t.si_verbose {
+                    a.push("--verbose".into());
+                }
+                if t.si_disasm {
+                    a.push("--disasm".into());
+                }
+                if t.si_effects {
+                    a.push("--effects".into());
+                }
+            }
+            ToolKind::Inspect => {
+                if !exe.is_file() {
+                    self.log.push("[!] Pick the game exe first.".into());
+                    return None;
+                }
+                a = vec!["inspect".into(), exe.to_string_lossy().to_string()];
+                if t.in_imports {
+                    a.push("--imports".into());
+                }
+                if t.in_exports {
+                    a.push("--exports".into());
+                }
+            }
+            ToolKind::Translate => {
+                a = vec!["translate".into()];
+                a.extend(translate_paths(&game, &exe));
+                if t.tr_cache {
+                    a.push("--cache".into());
+                }
+                if t.tr_validate {
+                    a.push("--validate".into());
+                }
+                if t.tr_pipelines {
+                    a.push("--pipelines".into());
+                }
+                if t.tr_list {
+                    a.push("--list".into());
+                }
+                let j = t.tr_jobs.trim();
+                if !j.is_empty() {
+                    match j.parse::<u32>() {
+                        Ok(n) if n > 0 => {
+                            a.push("--jobs".into());
+                            a.push(n.to_string());
+                        }
+                        _ => {
+                            self.log.push("[!] --jobs needs a positive number.".into());
+                            return None;
+                        }
+                    }
+                }
+            }
+            ToolKind::LibExports => {
+                if t.lib.trim().is_empty() {
+                    self.log.push("[!] Pick an import .lib first.".into());
+                    return None;
+                }
+                a = vec!["lib-exports".into(), t.lib.trim().to_string()];
+                if t.lib_list {
+                    a.push("--list".into());
+                }
+            }
+        }
+        Some(a)
+    }
+
+    /// The collapsible Debug section under the main buttons.
+    fn debug_menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let dim = Color32::from_rgb(210, 195, 235);
+        egui::CollapsingHeader::new(RichText::new("Debug").size(16.0).strong().color(ORANGE))
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(
+                        "These are VIctory's own debug switches. Any option set here uses its diagnostics build \
+                         (built automatically). Hover a name to see what it does.",
+                    )
+                    .size(11.0)
+                    .color(dim),
+                );
+                ui.checkbox(&mut self.dbg_force_diag, "Always use the diagnostics build");
+
+                ui.add_space(4.0);
+                ui.label(RichText::new("Run flags").strong().color(PINK));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("--unimplemented").monospace().size(11.0));
+                    egui::ComboBox::from_id_salt("unimpl")
+                        .selected_text(match self.unimpl {
+                            1 => "trap",
+                            2 => "zero",
+                            _ => "default",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.unimpl, 0, "default");
+                            ui.selectable_value(&mut self.unimpl, 1, "trap");
+                            ui.selectable_value(&mut self.unimpl, 2, "zero");
+                        });
+                    ui.checkbox(&mut self.strict, RichText::new("--strict").monospace().size(11.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(190.0, 24.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.label(RichText::new("title args (after --)").monospace().size(11.0));
+                        },
+                    );
+                    let w = (ui.available_width() - 4.0).max(60.0);
+                    ui.add_sized([w, 24.0], egui::TextEdit::singleline(&mut self.title_args));
+                });
+                ui.label(RichText::new("--console is the X / S icons above.").size(11.0).color(dim));
+
+                let mut last_group = "";
+                for i in 0..DBG.len() {
+                    let d = &DBG[i];
+                    if d.group != last_group {
+                        last_group = d.group;
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(d.group).strong().color(PINK));
+                        if d.group == "GPU / D3D12" {
+                            ui.checkbox(
+                                &mut self.cpu_render,
+                                RichText::new("VICTORY_D3D12_WARP (CPU rendering)").monospace().size(11.0),
+                            )
+                            .on_hover_text("Host device on the software adapter. Slow, but it cannot reset the driver.");
+                        }
+                    }
+                    match d.kind {
+                        DK::Flag => {
+                            let mut on = !self.dbg[i].is_empty();
+                            let r = ui
+                                .checkbox(&mut on, RichText::new(d.env).monospace().size(11.0))
+                                .on_hover_text(d.help);
+                            if r.changed() {
+                                self.dbg[i] = if on { "1".to_string() } else { String::new() };
+                            }
+                            if r.gained_focus() {
+                                r.scroll_to_me(None);
+                            }
+                        }
+                        _ => {
+                            ui.horizontal(|ui| {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(190.0, 24.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(RichText::new(d.env).monospace().size(11.0)).on_hover_text(d.help);
+                                    },
+                                );
+                                let browse = d.kind != DK::Text;
+                                let w = (ui.available_width() - if browse { 76.0 } else { 4.0 }).max(60.0);
+                                let r = ui.add_sized(
+                                    [w, 24.0],
+                                    egui::TextEdit::singleline(&mut self.dbg[i]).hint_text(d.hint),
+                                );
+                                if r.gained_focus() {
+                                    r.scroll_to_me(None);
+                                }
+                                if browse && ui.add_sized([68.0, 24.0], egui::Button::new("Browse")).clicked() {
+                                    let picked = if d.kind == DK::Dir {
+                                        rfd::FileDialog::new().pick_folder()
+                                    } else {
+                                        rfd::FileDialog::new().save_file()
+                                    };
+                                    if let Some(p) = picked {
+                                        self.dbg[i] = p.to_string_lossy().to_string();
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+
+                // ----- the other `victory` commands -----
+                ui.add_space(8.0);
+                ui.label(RichText::new("Tools (output goes to the log)").strong().color(PINK));
+                let busy = self.busy;
+                let mut run: Option<ToolKind> = None;
+
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add_enabled(!busy, egui::Button::new("config")).on_hover_text("victory config: check your paths").clicked() {
+                        run = Some(ToolKind::Config);
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut self.tools.census_missing, RichText::new("--missing").monospace().size(11.0));
+                    ui.checkbox(&mut self.tools.census_strict, RichText::new("--strict").monospace().size(11.0));
+                    if ui.add_enabled(!busy, egui::Button::new("census")).on_hover_text("victory census <game dir>").clicked() {
+                        run = Some(ToolKind::Census);
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut self.tools.si_verbose, RichText::new("--verbose").monospace().size(11.0));
+                    ui.checkbox(&mut self.tools.si_disasm, RichText::new("--disasm").monospace().size(11.0));
+                    ui.checkbox(&mut self.tools.si_effects, RichText::new("--effects").monospace().size(11.0));
+                    if ui.add_enabled(!busy, egui::Button::new("shader-info")).on_hover_text("victory shader-info on the shader pack, exe and DLLs").clicked() {
+                        run = Some(ToolKind::ShaderInfo);
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut self.tools.in_imports, RichText::new("--imports").monospace().size(11.0));
+                    ui.checkbox(&mut self.tools.in_exports, RichText::new("--exports").monospace().size(11.0));
+                    if ui.add_enabled(!busy, egui::Button::new("inspect")).on_hover_text("victory inspect <game exe>").clicked() {
+                        run = Some(ToolKind::Inspect);
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut self.tools.tr_cache, RichText::new("--cache").monospace().size(11.0));
+                    ui.checkbox(&mut self.tools.tr_pipelines, RichText::new("--pipelines").monospace().size(11.0));
+                    ui.checkbox(&mut self.tools.tr_validate, RichText::new("--validate").monospace().size(11.0));
+                    ui.checkbox(&mut self.tools.tr_list, RichText::new("--list").monospace().size(11.0));
+                    ui.label(RichText::new("--jobs").monospace().size(11.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.tools.tr_jobs).desired_width(36.0).hint_text("N"));
+                    if ui.add_enabled(!busy, egui::Button::new("translate")).on_hover_text("victory translate on the shader pack, exe and DLLs").clicked() {
+                        run = Some(ToolKind::Translate);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("lib-exports").monospace().size(11.0));
+                    let w = (ui.available_width() - 76.0 - 150.0).max(60.0);
+                    ui.add_sized([w, 24.0], egui::TextEdit::singleline(&mut self.tools.lib).hint_text("import .lib"));
+                    if ui.add_sized([68.0, 24.0], egui::Button::new("Browse")).clicked() {
+                        if let Some(p) = rfd::FileDialog::new().add_filter("Import library", &["lib"]).pick_file() {
+                            self.tools.lib = p.to_string_lossy().to_string();
+                        }
+                    }
+                    ui.checkbox(&mut self.tools.lib_list, RichText::new("--list").monospace().size(11.0));
+                    if ui.add_enabled(!busy, egui::Button::new("run")).clicked() {
+                        run = Some(ToolKind::LibExports);
+                    }
+                });
+                if let Some(k) = run {
+                    if let Some(a) = self.tool_args(k) {
+                        self.start(ctx, Job::Tool(a));
+                    }
+                }
+            });
     }
 }
 
@@ -1549,6 +2067,7 @@ impl eframe::App for App {
                     }
                     return;
                 }
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 glass(205).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
@@ -1653,6 +2172,9 @@ impl eframe::App for App {
                             }
                         });
                     });
+                    ui.add_space(6.0);
+                    self.debug_menu(ui, ctx);
+                });
                 });
             });
     }
@@ -1711,6 +2233,33 @@ mod tests {
         for no in ["GTA Vice City", "GTA V", "GTA San Andreas", "Games", "gta5 enhanced", "Steam"] {
             assert!(!looks_like_gta6(no), "{no}");
         }
+    }
+
+    #[test]
+    fn repo_slugs() {
+        assert_eq!(repo_slug("tkmnzk/VIctory-Launcher"), "tkmnzk/VIctory-Launcher");
+        assert_eq!(repo_slug("https://github.com/tkmnzk/VIctory-Launcher"), "tkmnzk/VIctory-Launcher");
+        assert_eq!(repo_slug("https://github.com/tkmnzk/VIctory-Launcher/"), "tkmnzk/VIctory-Launcher");
+        assert_eq!(repo_slug("github.com/a/b.git"), "a/b");
+        assert_eq!(repo_slug(" https://www.github.com/a/b "), "a/b");
+    }
+
+    #[test]
+    fn arg_splitting() {
+        assert_eq!(split_args("  -a  b "), vec!["-a", "b"]);
+        assert_eq!(split_args("--name \"two words\" x"), vec!["--name", "two words", "x"]);
+        assert!(split_args("   ").is_empty());
+    }
+
+    #[test]
+    fn debug_table_is_sane() {
+        let mut seen = std::collections::HashSet::new();
+        for d in DBG {
+            assert!(d.env.starts_with("VICTORY_"), "{}", d.env);
+            assert!(seen.insert(d.env), "duplicate {}", d.env);
+            assert!(!d.help.is_empty());
+        }
+        assert_eq!(DBG.len(), 25);
     }
 
     #[test]
