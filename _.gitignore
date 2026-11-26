@@ -1,0 +1,6 @@
+/target
+# per-user files the app creates next to the exe
+victory-launcher.settings.txt
+victory-launcher.updated
+*.old
+*.new

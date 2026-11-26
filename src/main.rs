@@ -1,0 +1,1730 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+//! VIctory Launcher GUI: installs prerequisites, clones + builds Marvisak/VIctory,
+//! writes victory.toml with your game dir, and launches with optional CPU (WARP) rendering.
+
+use eframe::egui::{self, Color32, RichText};
+use std::env;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const REPO_URL: &str = "https://github.com/Marvisak/VIctory.git";
+
+/// Self-updater: set this to "owner/repo" of the launcher's own GitHub repo once it exists
+/// (e.g. "yourname/victory-launcher"). Empty = the updater does nothing.
+/// Releases need a tag like v0.4.1 and an attached asset named exactly victory-launcher.exe.
+const UPDATE_REPO: &str = "";
+const EXE_ASSET: &str = "victory-launcher.exe";
+
+// ---------- plumbing ----------
+
+enum Msg {
+    Line(String),
+    Done(bool),
+    Behind(u32),
+    FxDir(String),
+    Started,
+    ToolsDone(bool),
+    Detected(Vec<(String, String)>),
+    Updating(Option<String>),
+}
+
+#[derive(Clone)]
+struct Logger {
+    tx: Sender<Msg>,
+    ctx: egui::Context,
+}
+
+impl Logger {
+    fn log(&self, s: impl Into<String>) {
+        let _ = self.tx.send(Msg::Line(s.into()));
+        self.ctx.request_repaint();
+    }
+    fn fx_dir(&self, p: String) {
+        let _ = self.tx.send(Msg::FxDir(p));
+        self.ctx.request_repaint();
+    }
+    fn detected(&self, v: Vec<(String, String)>) {
+        let _ = self.tx.send(Msg::Detected(v));
+        self.ctx.request_repaint();
+    }
+    fn updating(&self, t: Option<String>) {
+        let _ = self.tx.send(Msg::Updating(t));
+        self.ctx.request_repaint();
+    }
+    fn tools_done(&self, ok: bool) {
+        let _ = self.tx.send(Msg::ToolsDone(ok));
+        self.ctx.request_repaint();
+    }
+    fn started(&self) {
+        let _ = self.tx.send(Msg::Started);
+        self.ctx.request_repaint();
+    }
+    fn behind(&self, n: u32) {
+        let _ = self.tx.send(Msg::Behind(n));
+        self.ctx.request_repaint();
+    }
+    fn done(&self, ok: bool) {
+        let _ = self.tx.send(Msg::Done(ok));
+        self.ctx.request_repaint();
+    }
+}
+
+fn hide_window(c: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let _ = c;
+}
+
+fn pump<R: std::io::Read + Send + 'static>(l: Logger, r: R) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut rd = BufReader::new(r);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match rd.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let s = String::from_utf8_lossy(&buf);
+                    // cargo/winget use \r for progress bars; keep the last segment
+                    let line = s.trim_end().rsplit('\r').next().unwrap_or("").to_string();
+                    if !line.trim().is_empty() {
+                        l.log(line);
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Run a command, streaming output into the log. True on exit code 0.
+fn run(l: &Logger, prog: &str, args: &[&str], cwd: Option<&Path>, envs: &[(&str, &str)]) -> bool {
+    l.log(format!("> {prog} {}", args.join(" ")));
+    let mut c = Command::new(prog);
+    c.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(d) = cwd {
+        c.current_dir(d);
+    }
+    for (k, v) in envs {
+        c.env(k, v);
+    }
+    hide_window(&mut c);
+    let mut child = match c.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            l.log(format!("[error] couldn't start {prog}: {e}"));
+            return false;
+        }
+    };
+    let t1 = pump(l.clone(), child.stdout.take().unwrap());
+    let t2 = pump(l.clone(), child.stderr.take().unwrap());
+    let ok = child.wait().map(|s| s.success()).unwrap_or(false);
+    let _ = t1.join();
+    let _ = t2.join();
+    ok
+}
+
+fn works(prog: &str, args: &[&str]) -> bool {
+    let mut c = Command::new(prog);
+    c.args(args).stdout(Stdio::null()).stderr(Stdio::null()).stdin(Stdio::null());
+    hide_window(&mut c);
+    c.status().map(|s| s.success()).unwrap_or(false)
+}
+
+fn add_to_path(p: &str) {
+    if !Path::new(p).exists() {
+        return;
+    }
+    let cur = env::var("PATH").unwrap_or_default();
+    if !cur.to_lowercase().contains(&p.to_lowercase()) {
+        env::set_var("PATH", format!("{p};{cur}"));
+    }
+}
+
+fn refresh_paths() {
+    if let Ok(home) = env::var("USERPROFILE") {
+        add_to_path(&format!("{home}\\.cargo\\bin"));
+    }
+    add_to_path("C:\\Program Files\\Git\\cmd");
+}
+
+fn have_msvc() -> bool {
+    let vswhere = "C:\\Program Files (x86)\\Microsoft Visual Studio\\Installer\\vswhere.exe";
+    if !Path::new(vswhere).exists() {
+        return false;
+    }
+    let mut c = Command::new(vswhere);
+    c.args([
+        "-latest", "-products", "*",
+        "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+        "-property", "installationPath",
+    ]);
+    hide_window(&mut c);
+    matches!(c.output(), Ok(o) if o.status.success() && !o.stdout.is_empty())
+}
+
+// ---------- steps ----------
+
+/// Quick, silent check used at startup.
+fn prereqs_missing() -> bool {
+    refresh_paths();
+    !(works("git", &["--version"])
+        && works("rustup", &["--version"])
+        && works("cargo", &["--version"])
+        && have_msvc())
+}
+
+fn ensure_prereqs(l: &Logger) -> Result<(), String> {
+    l.log("== Checking system ==");
+    if !cfg!(windows) {
+        return Err("VIctory is Windows 10/11 x64 only.".into());
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if !is_x86_feature_detected!("avx2") {
+            return Err("Your CPU has no AVX2. VIctory needs it.".into());
+        }
+        l.log("[ok] CPU has AVX2");
+    }
+    refresh_paths();
+
+    let mut missing: Vec<(&str, &str, Option<&str>)> = Vec::new();
+    if works("git", &["--version"]) {
+        l.log("[ok] git");
+    } else {
+        l.log("[missing] git");
+        missing.push(("git", "Git.Git", None));
+    }
+    if works("rustup", &["--version"]) && works("cargo", &["--version"]) {
+        l.log("[ok] rustup/cargo");
+    } else {
+        l.log("[missing] rustup/cargo");
+        missing.push(("rustup", "Rustlang.Rustup", None));
+    }
+    if have_msvc() {
+        l.log("[ok] MSVC build tools");
+    } else {
+        l.log("[missing] MSVC build tools");
+        missing.push((
+            "MSVC build tools",
+            "Microsoft.VisualStudio.2022.BuildTools",
+            Some("--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"),
+        ));
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    if !works("winget", &["--version"]) {
+        return Err("Stuff is missing and winget isn't available. Install it manually and retry.".into());
+    }
+    l.log("== Installing missing stuff via winget (a UAC prompt may appear) ==");
+    for (name, id, ov) in &missing {
+        l.log(format!("Installing {name}..."));
+        let mut args = vec![
+            "install", "-e", "--id", id,
+            "--accept-package-agreements", "--accept-source-agreements",
+        ];
+        if let Some(o) = ov {
+            args.push("--override");
+            args.push(o);
+        }
+        if !run(l, "winget", &args, None, &[]) {
+            return Err(format!("winget failed installing {name}."));
+        }
+    }
+    refresh_paths();
+    if !works("git", &["--version"]) || !works("cargo", &["--version"]) || !have_msvc() {
+        return Err("Installed, but not detected yet. Restart this app (or log out/in) and run Install again.".into());
+    }
+    Ok(())
+}
+
+fn fetch_repo(l: &Logger, dir: &Path) -> Result<(), String> {
+    l.log("== Getting VIctory source ==");
+    if dir.join(".git").exists() {
+        if !run(l, "git", &["pull", "--ff-only"], Some(dir), &[]) {
+            return Err("git pull failed (local changes?).".into());
+        }
+    } else {
+        let d = dir.to_string_lossy().to_string();
+        if !run(l, "git", &["clone", REPO_URL, &d], None, &[]) {
+            return Err("git clone failed.".into());
+        }
+    }
+    Ok(())
+}
+
+fn is_inside(child: &Path, parent: &Path) -> bool {
+    let norm = |p: &Path| p.to_string_lossy().to_lowercase().replace('/', "\\").trim_end_matches('\\').to_string();
+    let (c, p) = (norm(child), norm(parent));
+    c == p || c.starts_with(&format!("{p}\\"))
+}
+
+/// Writes game_dir into victory.toml (creating it from the example if needed).
+fn write_config(l: &Logger, install: &Path, game: &Path) -> Result<(), String> {
+    l.log("== Writing victory.toml ==");
+    if is_inside(game, install) {
+        return Err("Game dir can't be inside the VIctory repo folder (the tools refuse that). Pick another spot or another install dir.".into());
+    }
+    let g = game.to_string_lossy().to_string();
+    if g.contains('\'') {
+        return Err("Game path contains a ' character, which breaks the TOML. Rename the folder.".into());
+    }
+    let cfg = install.join("victory.toml");
+    let src = if cfg.exists() { cfg.clone() } else { install.join("victory.example.toml") };
+    let text = std::fs::read_to_string(&src).map_err(|e| format!("can't read {}: {e}", src.display()))?;
+    let new_line = format!("game_dir = '{g}'");
+    let mut replaced = false;
+    let mut lines: Vec<String> = text
+        .lines()
+        .map(|ln| {
+            if !replaced && ln.trim_start().starts_with("game_dir") {
+                replaced = true;
+                new_line.clone()
+            } else {
+                ln.to_string()
+            }
+        })
+        .collect();
+    if !replaced {
+        let pos = lines.iter().position(|x| x.trim() == "[paths]").map(|i| i + 1);
+        match pos {
+            Some(i) => lines.insert(i, new_line),
+            None => {
+                lines.push("[paths]".into());
+                lines.push(new_line);
+            }
+        }
+    }
+    std::fs::write(&cfg, lines.join("\n") + "\n").map_err(|e| format!("can't write victory.toml: {e}"))?;
+    l.log(format!("game_dir = {g}"));
+    Ok(())
+}
+
+fn exe_for(install: &Path, cpu: bool) -> PathBuf {
+    install
+        .join("target")
+        .join(if cpu { "diag" } else { "release" })
+        .join("victory.exe")
+}
+
+/// CPU rendering lives in the diagnostics build, so that's what gets built when it's ticked.
+fn build(l: &Logger, install: &Path, cpu: bool) -> Result<PathBuf, String> {
+    let exe = exe_for(install, cpu);
+    if cpu {
+        l.log("== Building DIAGNOSTICS profile (needed for CPU rendering). First build is slow ==");
+        if !run(l, "cargo", &["build", "--profile", "diag", "-p", "victory", "--features", "diagnostics"], Some(install), &[]) {
+            return Err("cargo build (diag) failed. Read the log.".into());
+        }
+    } else {
+        l.log("== Building release. First build is slow ==");
+        if !run(l, "cargo", &["build", "--release", "-p", "victory"], Some(install), &[]) {
+            return Err("cargo build (release) failed. Read the log.".into());
+        }
+    }
+    if !exe.exists() {
+        return Err(format!("Build OK but {} is missing.", exe.display()));
+    }
+    Ok(exe)
+}
+
+fn git_out(args: &[&str], cwd: &Path) -> Option<String> {
+    let mut c = Command::new("git");
+    c.args(args)
+        .current_dir(cwd)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null());
+    hide_window(&mut c);
+    let o = c.output().ok()?;
+    if o.status.success() {
+        Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
+    } else {
+        None
+    }
+}
+
+/// How many commits the local VIctory checkout is behind its upstream.
+fn fetch_and_count(install: &Path) -> Result<u32, String> {
+    if !install.join(".git").exists() {
+        return Err("not installed yet".into());
+    }
+    git_out(&["fetch", "--quiet"], install).ok_or("git fetch failed (offline?)")?;
+    let n = git_out(&["rev-list", "--count", "HEAD..@{u}"], install)
+        .or_else(|| git_out(&["rev-list", "--count", "HEAD..origin/main"], install))
+        .ok_or("couldn't compare with upstream")?;
+    n.trim().parse::<u32>().map_err(|e| e.to_string())
+}
+
+fn check_updates(l: &Logger, install: &Path) -> Result<(), String> {
+    refresh_paths();
+    if !install.join(".git").exists() {
+        return Err("VIctory isn't installed in that folder yet. Hit Install / Update.".into());
+    }
+    l.log("== Checking VIctory for updates ==");
+    let n = fetch_and_count(install)?;
+    l.behind(n);
+    if n == 0 {
+        l.log("Up to date.");
+    } else {
+        l.log(format!("{n} new commit(s) available:"));
+        if let Some(out) = git_out(&["log", "HEAD..@{u}", "--oneline", "-n", "8"], install) {
+            for line in out.lines() {
+                l.log(format!("  {line}"));
+            }
+        }
+        l.log("Hit Install / Update to pull and rebuild.");
+    }
+    Ok(())
+}
+
+const FFX_REPO: &str = "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK.git";
+const FFX_FILES: [&str; 2] = [
+    "/Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_dx12.dll",
+    "/Kits/FidelityFX/signedbin/amd_fidelityfx_loader_dx12.dll",
+];
+
+fn fx_clone_dir() -> PathBuf {
+    let base = env::var("LOCALAPPDATA")
+        .or_else(|_| env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".into());
+    PathBuf::from(base).join("victory-launcher").join("fidelityfx-sdk")
+}
+
+fn fx_signedbin() -> PathBuf {
+    fx_clone_dir().join("Kits").join("FidelityFX").join("signedbin")
+}
+
+/// True when `fx` is empty or points into the folder this launcher manages itself.
+fn fx_is_managed(fx: &str) -> bool {
+    fx.trim().is_empty() || is_inside(Path::new(fx.trim()), &fx_clone_dir())
+}
+
+/// Sparse-clones just the upscaler + loader DLLs from AMD's SDK repo (about 35 MB once).
+/// Returns the signedbin folder to hand to VIctory.
+fn ensure_fidelityfx(l: &Logger, refresh: bool) -> Result<String, String> {
+    refresh_paths();
+    if !works("git", &["--version"]) {
+        return Err("git isn't installed yet. Run Install / Update first.".into());
+    }
+    let dir = fx_clone_dir();
+    let bin = fx_signedbin();
+    let dll = bin.join("amd_fidelityfx_upscaler_dx12.dll");
+    l.log("== FidelityFX: getting AMD's upscaler DLL (about 35 MB, one time) ==");
+
+    let mut sparse: Vec<&str> = vec!["sparse-checkout", "set", "--no-cone"];
+    sparse.extend(FFX_FILES);
+
+    if dir.join(".git").exists() {
+        if refresh || !dll.exists() {
+            run(l, "git", &sparse, Some(&dir), &[]); // also restores a deleted DLL
+            if !run(l, "git", &["pull", "--ff-only"], Some(&dir), &[]) {
+                if !dll.exists() {
+                    return Err("couldn't download FidelityFX (offline?).".into());
+                }
+                l.log("[warn] couldn't update FidelityFX, using the copy you already have.");
+            }
+        }
+    } else {
+        if let Some(parent) = dir.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let d = dir.to_string_lossy().to_string();
+        if !run(
+            l,
+            "git",
+            &["clone", "--depth", "1", "--filter=blob:none", "--sparse", FFX_REPO, &d],
+            None,
+            &[],
+        ) {
+            return Err("couldn't download FidelityFX (offline?).".into());
+        }
+        if !run(l, "git", &sparse, Some(&dir), &[]) {
+            return Err("FidelityFX checkout failed.".into());
+        }
+    }
+    if !dll.exists() {
+        return Err("FidelityFX downloaded but amd_fidelityfx_upscaler_dx12.dll is missing.".into());
+    }
+    Ok(bin.to_string_lossy().to_string())
+}
+
+fn install_all(
+    l: &Logger,
+    install: &Path,
+    game: &Path,
+    cpu: bool,
+    series_s: bool,
+    fx: &str,
+) -> Result<(), String> {
+    ensure_prereqs(l)?;
+    fetch_repo(l, install)?;
+    let _ = run(l, "cargo", &["xtask", "install-hooks"], Some(install), &[]); // non-fatal
+    write_config(l, install, game)?;
+    build(l, install, cpu)?;
+    if series_s && fx_is_managed(fx) {
+        match ensure_fidelityfx(l, true) {
+            Ok(p) => l.fx_dir(p),
+            Err(e) => l.log(format!("[warn] {e} The title's own upscaler DLLs will run instead.")),
+        }
+    }
+    l.behind(0);
+    l.log("== Install finished. Hit Launch. ==");
+    Ok(())
+}
+
+fn launch(
+    l: &Logger,
+    install: &Path,
+    game: &Path,
+    title_exe: &Path,
+    cpu: bool,
+    series_s: bool,
+    fidelityfx_dir: &str,
+) -> Result<(), String> {
+    if !title_exe.exists() {
+        return Err("Pick the game's .exe first (the title exe inside your dump).".into());
+    }
+    refresh_paths();
+    write_config(l, install, game)?; // keep config in sync with the GUI
+    let mut exe = exe_for(install, cpu);
+    if !exe.exists() {
+        l.log("Needed build doesn't exist yet, building it first...");
+        exe = build(l, install, cpu)?;
+    }
+    l.log(format!(
+        "== Launching as Xbox {} ({}) ==",
+        if series_s { "Series S" } else { "Series X" },
+        if cpu { "CPU/WARP rendering" } else { "GPU rendering" }
+    ));
+    let mut c = Command::new(&exe);
+    c.arg("run")
+        .arg(title_exe)
+        .arg("--execute")
+        .arg("--console")
+        .arg(if series_s { "series-s" } else { "series-x" })
+        .current_dir(install);
+    // Series S mode: upscale with the PC build of AMD FidelityFX (auto-downloaded if needed).
+    if series_s {
+        let mut fx = fidelityfx_dir.trim().to_string();
+        let have = !fx.is_empty() && Path::new(&fx).join("amd_fidelityfx_upscaler_dx12.dll").exists();
+        if !have && fx_is_managed(&fx) {
+            match ensure_fidelityfx(l, false) {
+                Ok(p) => {
+                    l.fx_dir(p.clone());
+                    fx = p;
+                }
+                Err(e) => l.log(format!("[warn] {e} The title's own upscaler DLLs will run instead.")),
+            }
+        }
+        if !fx.is_empty() {
+            if Path::new(&fx).join("amd_fidelityfx_upscaler_dx12.dll").exists() {
+                c.env("VICTORY_FIDELITYFX_DIR", &fx);
+                l.log(format!("FidelityFX dir: {fx}"));
+            } else {
+                l.log("[warn] amd_fidelityfx_upscaler_dx12.dll isn't in that FidelityFX folder, so the title's own DLLs will run.");
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0000_0010); // CREATE_NEW_CONSOLE so you see its log
+    }
+    c.spawn().map_err(|e| format!("couldn't start victory.exe: {e}"))?;
+    l.log("Started in its own console window.");
+    Ok(())
+}
+
+fn recompile(l: &Logger, install: &Path, game: &Path, cpu: bool) -> Result<(), String> {
+    let exe = exe_for(install, cpu);
+    if !exe.exists() {
+        return Err("Not built yet. Run Install first.".into());
+    }
+    write_config(l, install, game)?;
+    l.log("== Census (missing stuff check) ==");
+    let e = exe.to_string_lossy().to_string();
+    let g = game.to_string_lossy().to_string();
+    run(l, &e, &["census", &g, "--missing"], Some(install), &[]);
+    l.log("== Recompiling shaders (translate) ==");
+    if !run(l, &e, &["translate", &g], Some(install), &[]) {
+        return Err("translate failed or partly failed. See log.".into());
+    }
+    Ok(())
+}
+
+// ---------- launcher self-update (GitHub releases) ----------
+
+fn parse_ver(s: &str) -> Option<(u32, u32, u32)> {
+    let s = s.trim().trim_start_matches(|c| c == 'v' || c == 'V');
+    let mut it = s.split('.').map(|p| {
+        p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<u32>().ok()
+    });
+    Some((it.next()??, it.next().flatten().unwrap_or(0), it.next().flatten().unwrap_or(0)))
+}
+
+/// Tiny JSON string-value finder (avoids pulling in a JSON crate). Returns the value and
+/// the index just past it, so it can be called again to find the next occurrence.
+fn json_str_after(text: &str, key: &str, from: usize) -> Option<(String, usize)> {
+    let pat = format!("\"{key}\"");
+    let i = text.get(from..)?.find(&pat)? + from + pat.len();
+    let rest = &text[i..];
+    let colon = rest.find(':')?;
+    let rest2 = rest[colon + 1..].trim_start();
+    let body = rest2.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut esc = false;
+    for (n, ch) in body.char_indices() {
+        if esc {
+            out.push(ch);
+            esc = false;
+        } else if ch == '\\' {
+            esc = true;
+        } else if ch == '"' {
+            return Some((out, text.len() - body.len() + n + 1));
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+fn latest_release(repo: &str) -> Option<(String, String)> {
+    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let mut c = Command::new("curl.exe");
+    c.args([
+        "-sL", "-f", "--max-time", "15",
+        "-H", "User-Agent: victory-launcher",
+        "-H", "Accept: application/vnd.github+json",
+        &url,
+    ])
+    .stdin(Stdio::null());
+    hide_window(&mut c);
+    let out = c.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let (tag, _) = json_str_after(&text, "tag_name", 0)?;
+    let want = format!("/{EXE_ASSET}");
+    let mut pos = 0;
+    while let Some((u, next)) = json_str_after(&text, "browser_download_url", pos) {
+        if u.ends_with(&want) {
+            return Some((tag, u));
+        }
+        pos = next;
+    }
+    None
+}
+
+/// Checks GitHub for a newer launcher release. If there is one, downloads it, swaps the exe
+/// and restarts into it (never returns in that case). Ok(false) = nothing to do.
+fn self_update(l: &Logger) -> Result<bool, String> {
+    if UPDATE_REPO.trim().is_empty() {
+        return Ok(false);
+    }
+    let exe = env::current_exe().map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(exe.with_extension("old")); // leftover from the last update
+    let Some((tag, url)) = latest_release(UPDATE_REPO.trim()) else {
+        return Ok(false); // offline / no release yet: stay quiet
+    };
+    let (Some(remote), Some(local)) = (parse_ver(&tag), parse_ver(env!("CARGO_PKG_VERSION"))) else {
+        return Ok(false);
+    };
+    if remote <= local {
+        return Ok(false);
+    }
+    // Loop guard: if we already installed this tag once, don't do it again (e.g. the release
+    // was tagged higher than the version baked into the exe).
+    let marker = exe.with_file_name("victory-launcher.updated");
+    if std::fs::read_to_string(&marker).map(|t| t.trim() == tag).unwrap_or(false) {
+        return Ok(false);
+    }
+
+    l.updating(Some(tag.clone()));
+    l.log(format!("Updating launcher to {tag}..."));
+    let tmp = exe.with_extension("new");
+    let tmp_s = tmp.to_string_lossy().to_string();
+    if !run(l, "curl.exe", &["-sL", "-f", "--max-time", "300", "-o", &tmp_s, &url], None, &[]) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err("download failed".into());
+    }
+    let data = std::fs::read(&tmp).map_err(|e| e.to_string())?;
+    if data.len() < 500_000 || !data.starts_with(b"MZ") {
+        let _ = std::fs::remove_file(&tmp);
+        return Err("downloaded file doesn't look like a Windows exe".into());
+    }
+    drop(data);
+
+    let old = exe.with_extension("old");
+    let _ = std::fs::remove_file(&old);
+    std::fs::rename(&exe, &old).map_err(|e| format!("can't move the running exe ({e}); is it in a read-only folder?"))?;
+    if let Err(e) = std::fs::rename(&tmp, &exe) {
+        let _ = std::fs::rename(&old, &exe); // roll back
+        return Err(format!("can't put the new exe in place ({e})"));
+    }
+    let _ = std::fs::write(&marker, &tag);
+    Command::new(&exe).spawn().map_err(|e| format!("updated, but couldn't restart ({e}); open it again"))?;
+    std::process::exit(0);
+}
+
+// ---------- first-launch game finder ----------
+
+fn tokens(s: &str) -> Vec<String> {
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// "GTA 6", "gta6", "GTA_VI", "Grand Theft Auto VI" ... but not "GTA Vice City".
+fn looks_like_gta6(name: &str) -> bool {
+    let t = tokens(name);
+    if t.iter().any(|x| x == "gta6" || x == "gtavi") {
+        return true;
+    }
+    let is6 = |x: &String| x == "6" || x == "vi";
+    t.windows(2).any(|w| w[0] == "gta" && is6(&w[1]))
+        || t.windows(4).any(|w| w[0] == "grand" && w[1] == "theft" && w[2] == "auto" && is6(&w[3]))
+}
+
+/// Looks for Game.Scarlet.Master.exe (or close) up to 3 folders deep.
+fn find_game_exe(root: &Path) -> Option<PathBuf> {
+    let mut best: (u8, Option<PathBuf>) = (0, None);
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            if p.is_dir() {
+                if depth < 3 {
+                    stack.push((p, depth + 1));
+                }
+            } else if name.ends_with(".exe") {
+                let sc = if name == "game.scarlet.master.exe" {
+                    3
+                } else if name.contains("scarlet") && name.contains("master") {
+                    2
+                } else if name.contains("scarlet") {
+                    1
+                } else {
+                    0
+                };
+                if sc > best.0 {
+                    best = (sc, Some(p));
+                }
+            }
+        }
+    }
+    best.1
+}
+
+/// Scans every drive (a few folders deep) for a GTA 6 folder. Best match first.
+fn scan_for_game() -> Vec<(PathBuf, Option<PathBuf>)> {
+    const SKIP: [&str; 11] = [
+        "windows", "$recycle.bin", "system volume information", "appdata", "node_modules",
+        ".git", "programdata", "windowsapps", "recovery", "perflogs", "target",
+    ];
+    let start = Instant::now();
+    let mut found: Vec<(PathBuf, Option<PathBuf>, i32)> = Vec::new();
+    let mut visited = 0usize;
+    for letter in b'A'..=b'Z' {
+        if found.len() >= 8 || start.elapsed() > Duration::from_secs(30) {
+            break;
+        }
+        let root = PathBuf::from(format!("{}:\\", letter as char));
+        if !root.exists() {
+            continue;
+        }
+        let mut stack = vec![(root, 0usize)];
+        while let Some((dir, depth)) = stack.pop() {
+            if found.len() >= 8 || visited > 80_000 || start.elapsed() > Duration::from_secs(30) {
+                break;
+            }
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            for e in rd.flatten() {
+                let Ok(ft) = e.file_type() else { continue };
+                if !ft.is_dir() {
+                    continue;
+                }
+                let name = e.file_name().to_string_lossy().to_string();
+                let lname = name.to_lowercase();
+                if SKIP.contains(&lname.as_str()) {
+                    continue;
+                }
+                visited += 1;
+                let path = e.path();
+                if looks_like_gta6(&name) {
+                    let exe = find_game_exe(&path);
+                    let mut score = -(depth as i32);
+                    if lname.contains("xbox") {
+                        score += 3;
+                    }
+                    if let Some(x) = &exe {
+                        score += 10;
+                        let n = x.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+                        if n == "game.scarlet.master.exe" {
+                            score += 5;
+                        }
+                    }
+                    found.push((path, exe, score));
+                    continue; // don't dig inside a match
+                }
+                if depth < 3 {
+                    stack.push((path, depth + 1));
+                }
+            }
+        }
+    }
+    found.sort_by(|a, b| b.2.cmp(&a.2));
+    found.into_iter().map(|(p, e, _)| (p, e)).collect()
+}
+
+// ---------- Xbox controller (XInput) ----------
+
+#[derive(Clone, Copy, PartialEq)]
+enum PadCmd {
+    Up,
+    Down,
+    Left,
+    Right,
+    A,
+    B,
+}
+
+#[cfg(windows)]
+fn read_pad(slot: u32) -> Option<(u16, i16, i16)> {
+    use windows_sys::Win32::UI::Input::XboxController::{XInputGetState, XINPUT_STATE};
+    let mut st: XINPUT_STATE = unsafe { std::mem::zeroed() };
+    let r = unsafe { XInputGetState(slot, &mut st) };
+    if r == 0 {
+        Some((st.Gamepad.wButtons, st.Gamepad.sThumbLX, st.Gamepad.sThumbLY))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+fn read_pad(_slot: u32) -> Option<(u16, i16, i16)> {
+    None
+}
+
+struct Pad {
+    slot: Option<u32>,
+    last_scan: Option<Instant>,
+    next_fire: [Option<Instant>; 4], // up, down, left, right (for hold-to-repeat)
+    prev_a: bool,
+    prev_b: bool,
+}
+
+impl Pad {
+    fn new() -> Self {
+        Self { slot: None, last_scan: None, next_fire: [None; 4], prev_a: false, prev_b: false }
+    }
+
+    fn release_all(&mut self) {
+        self.next_fire = [None; 4];
+        self.prev_a = false;
+        self.prev_b = false;
+    }
+
+    fn poll(&mut self) -> Vec<PadCmd> {
+        const UP: u16 = 0x0001;
+        const DOWN: u16 = 0x0002;
+        const LEFT: u16 = 0x0004;
+        const RIGHT: u16 = 0x0008;
+        const A: u16 = 0x1000;
+        const B: u16 = 0x2000;
+        const DEAD: i16 = 16000;
+
+        let now = Instant::now();
+        if self.slot.is_none() {
+            // Looking for a controller is slowish, so only do it now and then.
+            if let Some(t) = self.last_scan {
+                if now.duration_since(t) < Duration::from_millis(1500) {
+                    return Vec::new();
+                }
+            }
+            self.last_scan = Some(now);
+            self.slot = (0..4u32).find(|s| read_pad(*s).is_some());
+            if self.slot.is_none() {
+                return Vec::new();
+            }
+        }
+        let Some((b, lx, ly)) = self.slot.and_then(read_pad) else {
+            self.slot = None; // unplugged
+            self.release_all();
+            return Vec::new();
+        };
+
+        let dirs = [
+            b & UP != 0 || ly > DEAD,
+            b & DOWN != 0 || ly < -DEAD,
+            b & LEFT != 0 || lx < -DEAD,
+            b & RIGHT != 0 || lx > DEAD,
+        ];
+        let cmds = [PadCmd::Up, PadCmd::Down, PadCmd::Left, PadCmd::Right];
+        let mut out = Vec::new();
+        for i in 0..4 {
+            if dirs[i] {
+                match self.next_fire[i] {
+                    None => {
+                        out.push(cmds[i]);
+                        self.next_fire[i] = Some(now + Duration::from_millis(400));
+                    }
+                    Some(t) if now >= t => {
+                        out.push(cmds[i]);
+                        self.next_fire[i] = Some(now + Duration::from_millis(130));
+                    }
+                    _ => {}
+                }
+            } else {
+                self.next_fire[i] = None;
+            }
+        }
+        let a = b & A != 0;
+        let bb = b & B != 0;
+        if a && !self.prev_a {
+            out.push(PadCmd::A);
+        }
+        if bb && !self.prev_b {
+            out.push(PadCmd::B);
+        }
+        self.prev_a = a;
+        self.prev_b = bb;
+        out
+    }
+}
+
+// ---------- saved settings ----------
+
+/// Preferred spot: next to the exe. Fallback (e.g. exe sits somewhere read-only): %APPDATA%.
+fn settings_paths() -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            v.push(dir.join("victory-launcher.settings.txt"));
+        }
+    }
+    if let Ok(a) = env::var("APPDATA") {
+        v.push(PathBuf::from(a).join("victory-launcher").join("settings.txt"));
+    }
+    v
+}
+
+/// Pulls game_dir out of an existing victory.toml (single or double quoted).
+fn game_dir_from_toml(install: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(install.join("victory.toml")).ok()?;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with("game_dir") {
+            let (_, v) = t.split_once('=')?;
+            let v = v.trim().trim_matches(|c| c == '\'' || c == '"');
+            if !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+// ---------- GUI ----------
+ 
+const BG_JPG: &[u8] = include_bytes!("../assets/bg.jpg");
+const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+
+const PINK: Color32 = Color32::from_rgb(255, 60, 160);
+const ORANGE: Color32 = Color32::from_rgb(255, 160, 70);
+const PURPLE: Color32 = Color32::from_rgb(120, 60, 200);
+const TEXT: Color32 = Color32::from_rgb(248, 238, 255);
+
+#[derive(Clone, Copy)]
+enum Job {
+    Install,
+    Launch,
+    Recompile,
+    CheckUpdates,
+    Fidelity,
+}
+
+struct App {
+    install_dir: String,
+    game_dir: String,
+    title_exe: String,
+    cpu_render: bool,
+    show_log: bool,
+    log: Vec<String>,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    busy: bool,
+    bg: egui::TextureHandle,
+    last_saved: String,
+    behind: Option<u32>,
+    console_s: bool,
+    fidelityfx_dir: String,
+    installing_tools: bool,
+    updating_launcher: Option<String>,
+    had_settings_file: bool,
+    detect: Detect,
+    pad: Pad,
+}
+
+/// First-launch "is this your game?" flow.
+enum Detect {
+    Idle,
+    Scanning,
+    Confirm { cands: Vec<(String, String)>, idx: usize },
+    NotFound,
+}
+
+fn glass(alpha: u8) -> egui::Frame {
+    egui::Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(14, 6, 34, alpha))
+        .stroke(egui::Stroke::new(1.5_f32, PINK))
+        .corner_radius(14)
+        .inner_margin(14)
+}
+
+fn apply_theme(ctx: &egui::Context) {
+    let mut v = egui::Visuals::dark();
+    v.override_text_color = Some(TEXT);
+    v.panel_fill = Color32::TRANSPARENT;
+    v.extreme_bg_color = Color32::from_rgba_unmultiplied(8, 3, 20, 230); // text boxes
+    v.selection.bg_fill = PINK;
+    v.selection.stroke = egui::Stroke::new(1.0_f32, Color32::WHITE);
+    v.hyperlink_color = ORANGE;
+    let r = egui::CornerRadius::same(8);
+    for w in [
+        &mut v.widgets.noninteractive,
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+        &mut v.widgets.open,
+    ] {
+        w.corner_radius = r;
+    }
+    v.widgets.inactive.bg_fill = Color32::from_rgb(52, 22, 92);
+    v.widgets.inactive.weak_bg_fill = Color32::from_rgb(52, 22, 92);
+    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, PURPLE);
+    v.widgets.hovered.bg_fill = Color32::from_rgb(120, 34, 120);
+    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(120, 34, 120);
+    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.5_f32, PINK);
+    v.widgets.active.bg_fill = PINK;
+    v.widgets.active.weak_bg_fill = PINK;
+    ctx.set_visuals(v);
+    ctx.style_mut(|s| {
+        s.spacing.item_spacing = egui::vec2(10.0, 8.0);
+        s.spacing.button_padding = egui::vec2(14.0, 6.0);
+    });
+}
+
+/// One full-width row: fixed label, text box that stretches, fixed Browse button.
+fn path_row(ui: &mut egui::Ui, label: &str, value: &mut String) -> bool {
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            egui::vec2(72.0, 26.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.label(label);
+            },
+        );
+        let w = (ui.available_width() - 72.0 - ui.spacing().item_spacing.x).max(60.0);
+        ui.add_sized([w, 26.0], egui::TextEdit::singleline(value));
+        clicked = ui.add_sized([72.0, 26.0], egui::Button::new("Browse")).clicked();
+    });
+    clicked
+}
+
+/// Little hand-drawn console icon button (X = black tower, S = white box).
+fn console_icon(ui: &mut egui::Ui, selected: bool, series_s: bool, tip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::click());
+    let p = ui.painter();
+    let bg = if selected {
+        Color32::from_rgba_unmultiplied(255, 60, 160, 70)
+    } else if resp.hovered() {
+        Color32::from_white_alpha(28)
+    } else {
+        Color32::from_black_alpha(100)
+    };
+    let edge = if selected { PINK } else { PURPLE };
+    p.rect_filled(rect, 8, bg);
+    p.rect_stroke(rect, 8, egui::Stroke::new(if selected { 2.0_f32 } else { 1.0_f32 }, edge), egui::StrokeKind::Inside);
+
+    if resp.has_focus() {
+        p.rect_stroke(rect, 8, egui::Stroke::new(2.5_f32, ORANGE), egui::StrokeKind::Inside);
+    }
+    let c = rect.center() + egui::vec2(0.0, -5.0);
+    if series_s {
+        let r = egui::Rect::from_center_size(c, egui::vec2(15.0, 25.0));
+        p.rect_filled(r, 3, Color32::from_rgb(242, 242, 247));
+        p.rect_stroke(r, 3, egui::Stroke::new(1.0_f32, Color32::from_gray(160)), egui::StrokeKind::Inside);
+        p.circle_filled(egui::pos2(c.x, r.min.y + 8.0), 4.5, Color32::from_rgb(30, 30, 36));
+    } else {
+        let r = egui::Rect::from_center_size(c, egui::vec2(15.0, 29.0));
+        p.rect_filled(r, 3, Color32::from_rgb(18, 18, 22));
+        p.rect_stroke(r, 3, egui::Stroke::new(1.0_f32, Color32::from_gray(95)), egui::StrokeKind::Inside);
+        p.circle_stroke(egui::pos2(c.x, r.min.y + 8.0), 4.5, egui::Stroke::new(1.5_f32, Color32::from_rgb(110, 220, 110)));
+    }
+    p.text(
+        egui::pos2(rect.center().x, rect.max.y - 7.0),
+        egui::Align2::CENTER_CENTER,
+        if series_s { "S" } else { "X" },
+        egui::FontId::proportional(11.0),
+        TEXT,
+    );
+    resp.on_hover_text(tip)
+}
+
+fn big_button(text: &str, fill: Color32, text_color: Color32) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text.to_string()).size(14.0).strong().color(text_color))
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0_f32, Color32::from_white_alpha(70)))
+        .min_size(egui::vec2(118.0, 34.0))
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        apply_theme(&cc.egui_ctx);
+        let img = image::load_from_memory(BG_JPG).expect("bg").to_rgba8();
+        let size = [img.width() as usize, img.height() as usize];
+        let bg = cc.egui_ctx.load_texture(
+            "bg",
+            egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()),
+            egui::TextureOptions::LINEAR,
+        );
+        let home = env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".into());
+        let (tx, rx) = channel();
+        let mut app = Self {
+            install_dir: format!("{home}\\victory-src"),
+            game_dir: String::new(),
+            title_exe: String::new(),
+            cpu_render: true, // safe default: real GPU can hang / reset the driver
+            show_log: false, // opens by itself when a job starts
+            log: vec!["Pick your game folder, then hit Install.".into()],
+            tx,
+            rx,
+            busy: false,
+            bg,
+            last_saved: String::new(),
+            behind: None,
+            console_s: false,
+            fidelityfx_dir: String::new(),
+            installing_tools: false,
+            updating_launcher: None,
+            had_settings_file: false,
+            detect: Detect::Idle,
+            pad: Pad::new(),
+        };
+        app.load_settings();
+
+        // Startup: install anything missing automatically, then quietly check for VIctory updates.
+        refresh_paths();
+        let install = PathBuf::from(app.install_dir.trim());
+        let l = Logger { tx: app.tx.clone(), ctx: cc.egui_ctx.clone() };
+        // First launch (no settings file next to the exe): look for the game on every drive,
+        // even if a game dir is already known (from victory.toml), because the exe is still unknown.
+        if !app.had_settings_file && cfg!(windows) {
+            app.detect = Detect::Scanning;
+            let l2 = l.clone();
+            thread::spawn(move || {
+                let res = scan_for_game()
+                    .into_iter()
+                    .map(|(f, e)| {
+                        (
+                            f.to_string_lossy().to_string(),
+                            e.map(|x| x.to_string_lossy().to_string()).unwrap_or_default(),
+                        )
+                    })
+                    .collect();
+                l2.detected(res);
+            });
+        }
+        thread::spawn(move || {
+            if let Err(e) = self_update(&l) {
+                l.updating(None);
+                l.log(format!("[warn] launcher update failed: {e}"));
+            }
+            if prereqs_missing() {
+                l.started();
+                let ok = match ensure_prereqs(&l) {
+                    Ok(()) => {
+                        l.log("== Everything needed is installed. ==");
+                        true
+                    }
+                    Err(e) => {
+                        l.log(format!("[FAIL] {e}"));
+                        false
+                    }
+                };
+                l.tools_done(ok);
+            }
+            if let Ok(n) = fetch_and_count(&install) {
+                l.behind(n);
+            }
+        });
+        app
+    }
+
+    fn settings_string(&self) -> String {
+        format!(
+            "game_dir={}\ntitle_exe={}\ninstall_dir={}\ncpu_render={}\nconsole={}\nfidelityfx_dir={}\n",
+            self.game_dir,
+            self.title_exe,
+            self.install_dir,
+            self.cpu_render,
+            if self.console_s { "series-s" } else { "series-x" },
+            self.fidelityfx_dir
+        )
+    }
+
+    fn save_settings(&self, snap: &str) {
+        for p in settings_paths() {
+            if let Some(dir) = p.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if std::fs::write(&p, snap).is_ok() {
+                return;
+            }
+        }
+    }
+
+    fn load_settings(&mut self) {
+        let found = settings_paths().into_iter().find_map(|p| std::fs::read_to_string(p).ok());
+        self.had_settings_file = found.is_some();
+        if let Some(text) = found {
+            for line in text.lines() {
+                if let Some((k, v)) = line.split_once('=') {
+                    match k {
+                        "game_dir" => self.game_dir = v.to_string(),
+                        "title_exe" => self.title_exe = v.to_string(),
+                        "install_dir" if !v.is_empty() => self.install_dir = v.to_string(),
+                        "cpu_render" => self.cpu_render = v != "false",
+                        "console" => self.console_s = v == "series-s",
+                        "fidelityfx_dir" => self.fidelityfx_dir = v.to_string(),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        // Fall back to whatever an earlier install wrote into victory.toml.
+        if self.game_dir.is_empty() {
+            if let Some(g) = game_dir_from_toml(Path::new(&self.install_dir)) {
+                self.game_dir = g;
+            }
+        }
+        if !self.game_dir.is_empty() {
+            if self.title_exe.is_empty() {
+                self.guess_exe();
+            }
+            self.log = vec!["Restored your last settings.".into()];
+        }
+        self.last_saved = self.settings_string();
+    }
+
+    fn guess_exe(&mut self) {
+        let Ok(rd) = std::fs::read_dir(&self.game_dir) else { return };
+        let mut exes: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().map(|x| x.eq_ignore_ascii_case("exe")).unwrap_or(false))
+            .collect();
+        exes.sort();
+        let pick = exes
+            .iter()
+            .find(|p| {
+                let n = p.file_name().unwrap().to_string_lossy().to_lowercase();
+                n.contains("gta") || n.contains("title")
+            })
+            .or(exes.first());
+        if let Some(p) = pick {
+            self.title_exe = p.to_string_lossy().to_string();
+        }
+    }
+
+    fn start(&mut self, ctx: &egui::Context, job: Job) {
+        if !matches!(job, Job::CheckUpdates | Job::Fidelity) && self.game_dir.trim().is_empty() {
+            self.log.push("[!] Select your game directory first.".into());
+            return;
+        }
+        self.busy = true;
+        self.show_log = true;
+        let l = Logger { tx: self.tx.clone(), ctx: ctx.clone() };
+        let install = PathBuf::from(self.install_dir.trim());
+        let game = PathBuf::from(self.game_dir.trim());
+        let title = PathBuf::from(self.title_exe.trim());
+        let cpu = self.cpu_render;
+        let series_s = self.console_s;
+        let fx = self.fidelityfx_dir.trim().to_string();
+        thread::spawn(move || {
+            let r = match job {
+                Job::Install => install_all(&l, &install, &game, cpu, series_s, &fx),
+                Job::Launch => launch(&l, &install, &game, &title, cpu, series_s, &fx),
+                Job::Recompile => recompile(&l, &install, &game, cpu),
+                Job::CheckUpdates => check_updates(&l, &install),
+                Job::Fidelity => ensure_fidelityfx(&l, true).map(|p| l.fx_dir(p)),
+            };
+            match r {
+                Ok(()) => l.done(true),
+                Err(e) => {
+                    l.log(format!("[FAIL] {e}"));
+                    l.done(false);
+                }
+            }
+        });
+    }
+}
+
+impl eframe::App for App {
+    /// Turns the Xbox controller into keyboard presses egui already understands:
+    /// D-pad / left stick = move focus, A = press, B = unfocus.
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if !raw.focused {
+            self.pad.release_all(); // never steal controller input while the game window is in front
+            return;
+        }
+        let cmds = self.pad.poll();
+        if cmds.is_empty() {
+            return;
+        }
+        let none_focused = ctx.memory(|m| m.focused()).is_none();
+        for c in cmds {
+            let (key, shift) = match c {
+                PadCmd::Up => (egui::Key::ArrowUp, false),
+                PadCmd::Down => (egui::Key::ArrowDown, false),
+                PadCmd::Left => (egui::Key::Tab, true),
+                PadCmd::Right => (egui::Key::Tab, false),
+                PadCmd::A => (egui::Key::Enter, false),
+                PadCmd::B => (egui::Key::Escape, false),
+            };
+            // Nothing selected yet: the first press just selects the first (or last) widget.
+            let (key, shift) = if none_focused && c != PadCmd::B {
+                (egui::Key::Tab, matches!(c, PadCmd::Up | PadCmd::Left))
+            } else {
+                (key, shift)
+            };
+            let modifiers = if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
+            for pressed in [true, false] {
+                raw.events.push(egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                });
+            }
+            if none_focused {
+                break;
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        // Keep polling the controller: quick when one is connected, lazy when not.
+        let ms = if self.pad.slot.is_some() { 33 } else { 400 };
+        ctx.request_repaint_after(Duration::from_millis(ms));
+
+        while let Ok(m) = self.rx.try_recv() {
+            match m {
+                Msg::Line(s) => {
+                    self.log.push(s);
+                    if self.log.len() > 5000 {
+                        self.log.drain(..1000);
+                    }
+                }
+                Msg::Behind(n) => self.behind = Some(n),
+                Msg::FxDir(p) => self.fidelityfx_dir = p,
+                Msg::Updating(t) => self.updating_launcher = t,
+                Msg::Detected(v) => {
+                    // Only act if the user hasn't already skipped the screen.
+                    if matches!(self.detect, Detect::Scanning) {
+                        self.detect = if v.is_empty() {
+                            Detect::NotFound
+                        } else {
+                            Detect::Confirm { cands: v, idx: 0 }
+                        };
+                    }
+                }
+                Msg::Started => {
+                    self.busy = true;
+                    self.installing_tools = true;
+                }
+                Msg::ToolsDone(ok) => {
+                    self.busy = false;
+                    self.installing_tools = false;
+                    self.show_log = !ok; // clean screen on success, log open on failure
+                    if !ok {
+                        self.log.push("-- tools setup stopped. Fix the error above, then restart the app. --".into());
+                    }
+                }
+                Msg::Done(ok) => {
+                    self.busy = false;
+                    self.log.push(if ok { "-- done --".into() } else { "-- stopped --".into() });
+                }
+            }
+        }
+
+        // Autosave settings whenever something changed.
+        let snap = self.settings_string();
+        if snap != self.last_saved {
+            self.save_settings(&snap);
+            self.last_saved = snap;
+        }
+
+        // Background art, painted first so everything else sits on top.
+        let screen = ctx.screen_rect();
+        ctx.layer_painter(egui::LayerId::background()).image(
+            self.bg.id(),
+            screen,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+
+        // Bottom: log (toggleable) + disclaimer.
+        egui::TopBottomPanel::bottom("bottom")
+            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 8)))
+            .show(ctx, |ui| {
+                if self.show_log && !self.installing_tools {
+                    glass(215).inner_margin(10).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        egui::ScrollArea::vertical()
+                            .stick_to_bottom(true)
+                            .max_height(90.0)
+                            .min_scrolled_height(90.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for line in &self.log {
+                                    ui.label(RichText::new(line).monospace().size(12.0));
+                                }
+                            });
+                    });
+                    ui.add_space(6.0);
+                }
+                ui.vertical_centered(|ui| {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(0, 0, 0, 150))
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::symmetric(10, 3))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("This app isn't affiliated with VIctory or Rockstar Games.")
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(210, 195, 235)),
+                            );
+                        });
+                });
+            });
+
+        // Top: controls card over the sky.
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().inner_margin(12))
+            .show(ctx, |ui| {
+                if self.installing_tools || self.updating_launcher.is_some() {
+                    // Splash: nothing clickable, just tell people what's going on.
+                    let last = self.log.last().cloned().unwrap_or_default();
+                    let last: String = last.chars().take(70).collect();
+                    let (title, sub) = match &self.updating_launcher {
+                        Some(t) => (
+                            format!("Updating launcher to {t}\u{2026}"),
+                            "Downloading the new version. The launcher restarts by itself.".to_string(),
+                        ),
+                        None => (
+                            "Installing required tools\u{2026}".to_string(),
+                            "First-time setup. This can take a few minutes, and Windows may ask for permission.".to_string(),
+                        ),
+                    };
+                    ui.add_space(70.0);
+                    ui.vertical_centered(|ui| {
+                        glass(225).show(ui, |ui| {
+                            ui.set_width(400.0);
+                            ui.vertical_centered(|ui| {
+                                ui.add(egui::Spinner::new().size(40.0).color(PINK));
+                                ui.add_space(8.0);
+                                ui.label(RichText::new(title).size(24.0).strong().color(ORANGE));
+                                ui.label(
+                                    RichText::new(sub)
+                                        .size(12.0)
+                                        .color(Color32::from_rgb(210, 195, 235)),
+                                );
+                                ui.add_space(6.0);
+                                ui.label(RichText::new(last).monospace().size(11.0).weak());
+                            });
+                        });
+                    });
+                    return;
+                }
+                if !matches!(self.detect, Detect::Idle) {
+                    #[derive(PartialEq)]
+                    enum Act {
+                        None,
+                        Proceed,
+                        Manual,
+                        Next,
+                    }
+                    let mut act = Act::None;
+                    let cur = match &self.detect {
+                        Detect::Confirm { cands, idx } => Some((cands[*idx].clone(), cands.len(), *idx)),
+                        _ => None,
+                    };
+                    let sub_col = Color32::from_rgb(210, 195, 235);
+                    ui.add_space(70.0);
+                    ui.vertical_centered(|ui| {
+                        glass(225).show(ui, |ui| {
+                            ui.set_width(470.0);
+                            ui.vertical_centered(|ui| match &self.detect {
+                                Detect::Scanning => {
+                                    ui.add(egui::Spinner::new().size(40.0).color(PINK));
+                                    ui.add_space(8.0);
+                                    ui.label(RichText::new("Looking for your game\u{2026}").size(24.0).strong().color(ORANGE));
+                                    ui.label(RichText::new("Searching your drives for GTA 6 (Xbox).").size(12.0).color(sub_col));
+                                    ui.add_space(8.0);
+                                    if ui.add(big_button("Enter manually", PURPLE, Color32::WHITE)).clicked() {
+                                        act = Act::Manual;
+                                    }
+                                }
+                                Detect::Confirm { .. } => {
+                                    if let Some(((folder, exe), n, i)) = &cur {
+                                        ui.label(RichText::new("Found your game?").size(24.0).strong().color(ORANGE));
+                                        ui.add_space(4.0);
+                                        ui.label(RichText::new("Folder").size(11.0).color(sub_col));
+                                        ui.label(RichText::new(folder.as_str()).monospace().size(11.0));
+                                        ui.add_space(2.0);
+                                        ui.label(RichText::new("Game exe").size(11.0).color(sub_col));
+                                        let exe_txt = if exe.is_empty() { "(not found, you can pick it next)" } else { exe.as_str() };
+                                        ui.label(RichText::new(exe_txt).monospace().size(11.0));
+                                        ui.add_space(10.0);
+                                        ui.horizontal(|ui| {
+                                            if ui.add(big_button("Proceed", PINK, Color32::WHITE)).clicked() {
+                                                act = Act::Proceed;
+                                            }
+                                            if ui.add(big_button("Not it? Enter manually", PURPLE, Color32::WHITE)).clicked() {
+                                                act = Act::Manual;
+                                            }
+                                        });
+                                        if *n > 1
+                                            && ui.button(format!("Next match ({}/{})", i + 1, n)).clicked()
+                                        {
+                                            act = Act::Next;
+                                        }
+                                    }
+                                }
+                                Detect::NotFound => {
+                                    ui.label(RichText::new("Couldn't find it automatically").size(22.0).strong().color(ORANGE));
+                                    ui.label(RichText::new("No GTA 6 folder turned up. You can pick it yourself on the next screen.").size(12.0).color(sub_col));
+                                    ui.add_space(8.0);
+                                    if ui.add(big_button("Enter manually", PURPLE, Color32::WHITE)).clicked() {
+                                        act = Act::Manual;
+                                    }
+                                }
+                                Detect::Idle => {}
+                            });
+                        });
+                    });
+                    match act {
+                        Act::Proceed => {
+                            if let Some(((f, e), _, _)) = cur {
+                                self.game_dir = f;
+                                self.title_exe = e;
+                                if self.title_exe.is_empty() {
+                                    self.guess_exe();
+                                }
+                            }
+                            self.detect = Detect::Idle;
+                        }
+                        Act::Manual => self.detect = Detect::Idle,
+                        Act::Next => {
+                            if let Detect::Confirm { cands, idx } = &mut self.detect {
+                                *idx = (*idx + 1) % cands.len();
+                            }
+                        }
+                        Act::None => {}
+                    }
+                    return;
+                }
+                glass(205).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("VIctory").size(28.0).strong().color(PINK));
+                        ui.label(RichText::new("Launcher").size(28.0).strong().color(ORANGE));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.checkbox(&mut self.show_log, "Show log");
+                            let can = !self.busy;
+                            if ui.add_enabled(can, egui::Button::new("Check updates")).clicked() {
+                                self.start(ctx, Job::CheckUpdates);
+                            }
+                        });
+                    });
+                    ui.label(
+                        RichText::new("Unofficial helper for Marvisak/VIctory. Bring your own game files.")
+                            .small()
+                            .color(Color32::from_rgb(210, 195, 235)),
+                    );
+                    ui.add_space(6.0);
+
+                    if path_row(ui, "Game dir", &mut self.game_dir) {
+                        if let Some(p) = rfd::FileDialog::new().set_title("Select your game directory").pick_folder() {
+                            self.game_dir = p.to_string_lossy().to_string();
+                            self.guess_exe();
+                        }
+                    }
+                    if path_row(ui, "Game exe", &mut self.title_exe) {
+                        let mut d = rfd::FileDialog::new().add_filter("Executable", &["exe"]);
+                        if !self.game_dir.is_empty() {
+                            d = d.set_directory(&self.game_dir);
+                        }
+                        if let Some(p) = d.pick_file() {
+                            self.title_exe = p.to_string_lossy().to_string();
+                        }
+                    }
+                    if path_row(ui, "Install to", &mut self.install_dir) {
+                        if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                            self.install_dir = p.to_string_lossy().to_string();
+                        }
+                    }
+
+                    if self.console_s {
+                        if path_row(ui, "FidelityFX", &mut self.fidelityfx_dir) {
+                            if let Some(p) = rfd::FileDialog::new()
+                                .set_title("FidelityFX SDK: Kits/FidelityFX/signedbin")
+                                .pick_folder()
+                            {
+                                self.fidelityfx_dir = p.to_string_lossy().to_string();
+                            }
+                        }
+                        ui.label(
+                            RichText::new("Filled in automatically (downloaded from AMD). Or point it at your own signedbin folder.")
+                                .size(11.0)
+                                .color(Color32::from_rgb(210, 195, 235)),
+                        );
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.cpu_render, "CPU rendering (VICTORY_D3D12_WARP=1)")
+                            .on_hover_text(
+                                "Slow, but can't crash your GPU driver. Uses the diagnostics build, \
+                                 since the README lists this variable under diagnostics.",
+                            );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            match self.behind {
+                                Some(0) => {
+                                    ui.label(RichText::new("VIctory is up to date").small().color(Color32::from_rgb(140, 230, 170)));
+                                }
+                                Some(n) => {
+                                    ui.label(RichText::new(format!("Update available ({n} new)")).small().strong().color(ORANGE));
+                                }
+                                None => {}
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+
+                    ui.horizontal(|ui| {
+                        ui.add_enabled_ui(!self.busy, |ui| {
+                            if ui.add(big_button("Install / Update", PINK, Color32::WHITE)).clicked() {
+                                self.start(ctx, Job::Install);
+                            }
+                            if ui.add(big_button("Launch", ORANGE, Color32::from_rgb(30, 10, 40))).clicked() {
+                                self.start(ctx, Job::Launch);
+                            }
+                            if ui.add(big_button("Recompile shaders", PURPLE, Color32::WHITE)).clicked() {
+                                self.start(ctx, Job::Recompile);
+                            }
+                        });
+                        if self.busy {
+                            ui.spinner();
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if console_icon(ui, !self.console_s, false, "Xbox Series X mode (default)").clicked() {
+                                self.console_s = false;
+                            }
+                            if console_icon(ui, self.console_s, true, "Xbox Series S mode").clicked() {
+                                self.console_s = true;
+                                if self.fidelityfx_dir.trim().is_empty() && !self.busy {
+                                    self.start(ctx, Job::Fidelity); // grabs AMD's upscaler DLL automatically
+                                }
+                            }
+                        });
+                    });
+                });
+            });
+    }
+}
+
+fn main() -> eframe::Result {
+    let icon = image::load_from_memory(ICON_PNG).expect("icon").to_rgba8();
+    let (w, h) = (icon.width(), icon.height());
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("VIctory Launcher")
+        .with_inner_size([600.0, 600.0])
+        .with_resizable(false)
+        .with_maximize_button(false)
+        .with_icon(egui::IconData { rgba: icon.into_raw(), width: w, height: h });
+    let opts = eframe::NativeOptions { viewport, ..Default::default() };
+    eframe::run_native("VIctory Launcher", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions() {
+        assert_eq!(parse_ver("v0.4.1"), Some((0, 4, 1)));
+        assert_eq!(parse_ver("1.2"), Some((1, 2, 0)));
+        assert_eq!(parse_ver("V2.0.0-beta"), Some((2, 0, 0)));
+        assert!(parse_ver("v0.4.1") > parse_ver("0.4.0"));
+        assert!(parse_ver("v0.10.0") > parse_ver("0.9.9"));
+        assert_eq!(parse_ver("nightly"), None);
+    }
+
+    #[test]
+    fn github_json() {
+        let pretty = "{\n  \"url\": \"x\",\n  \"tag_name\": \"v0.5.0\",\n  \"assets\": [\n    {\n      \"name\": \"notes.txt\",\n      \"browser_download_url\": \"https://github.com/o/r/releases/download/v0.5.0/notes.txt\"\n    },\n    {\n      \"name\": \"victory-launcher.exe\",\n      \"browser_download_url\": \"https://github.com/o/r/releases/download/v0.5.0/victory-launcher.exe\"\n    }\n  ]\n}";
+        let (tag, _) = json_str_after(pretty, "tag_name", 0).unwrap();
+        assert_eq!(tag, "v0.5.0");
+        let mut pos = 0;
+        let mut urls = vec![];
+        while let Some((u, n)) = json_str_after(pretty, "browser_download_url", pos) {
+            urls.push(u);
+            pos = n;
+        }
+        assert_eq!(urls.len(), 2);
+        assert!(urls[1].ends_with("/victory-launcher.exe"));
+        let compact = "{\"tag_name\":\"v1.0.0\",\"body\":\"a \\\"quoted\\\" word\"}";
+        assert_eq!(json_str_after(compact, "tag_name", 0).unwrap().0, "v1.0.0");
+        assert_eq!(json_str_after(compact, "body", 0).unwrap().0, "a \"quoted\" word");
+    }
+
+    #[test]
+    fn gta6_names() {
+        for yes in ["GTA 6", "gta6", "GTA_VI_Xbox", "GTA 6 Xbox Series", "Grand Theft Auto VI", "gta-6-xbox-dump"] {
+            assert!(looks_like_gta6(yes), "{yes}");
+        }
+        for no in ["GTA Vice City", "GTA V", "GTA San Andreas", "Games", "gta5 enhanced", "Steam"] {
+            assert!(!looks_like_gta6(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn finds_exe() {
+        let root = std::env::temp_dir().join("vl_test_gta6");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Content/bin")).unwrap();
+        std::fs::write(root.join("launcher.exe"), b"x").unwrap();
+        std::fs::write(root.join("Content/bin/Game.Scarlet.Master.exe"), b"x").unwrap();
+        let f = find_game_exe(&root).unwrap();
+        assert!(f.to_string_lossy().ends_with("Game.Scarlet.Master.exe"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

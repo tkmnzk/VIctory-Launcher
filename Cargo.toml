@@ -1,0 +1,17 @@
+[package]
+name = "victory-launcher"
+version = "1.0.0"
+edition = "2021"
+
+[dependencies]
+eframe = "0.31"
+rfd = "0.15"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_UI_Input_XboxController"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
