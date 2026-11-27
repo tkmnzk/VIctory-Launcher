@@ -27,6 +27,7 @@ enum Msg {
     ToolsDone(bool),
     Detected(Vec<(String, String)>),
     Updating(Option<String>),
+    Banner(String),
 }
 
 #[derive(Clone)]
@@ -42,6 +43,10 @@ impl Logger {
     }
     fn fx_dir(&self, p: String) {
         let _ = self.tx.send(Msg::FxDir(p));
+        self.ctx.request_repaint();
+    }
+    fn banner(&self, s: String) {
+        let _ = self.tx.send(Msg::Banner(s));
         self.ctx.request_repaint();
     }
     fn detected(&self, v: Vec<(String, String)>) {
@@ -221,7 +226,8 @@ fn ensure_prereqs(l: &Logger) -> Result<(), String> {
         return Ok(());
     }
     if !works("winget", &["--version"]) {
-        return Err("Stuff is missing and winget isn't available. Install it manually and retry.".into());
+        l.banner("Windows Package Manager (winget) is missing, so the launcher can't install git, Rust or the build tools. Install \"App Installer\" from the Microsoft Store and restart the launcher, or install those three by hand.".into());
+        return Err("winget isn't available.".into());
     }
     l.log("== Installing missing stuff via winget (a UAC prompt may appear) ==");
     for (name, id, ov) in &missing {
@@ -519,6 +525,9 @@ fn split_args(s: &str) -> Vec<String> {
 }
 
 fn launch(l: &Logger, install: &Path, game: &Path, title_exe: &Path, o: &RunOpts) -> Result<(), String> {
+    if !game.is_dir() {
+        return Err("Your game folder isn't there anymore. Pick it again with Browse.".into());
+    }
     if !title_exe.exists() {
         return Err("Pick the game's .exe first (the title exe inside your dump).".into());
     }
@@ -1002,6 +1011,17 @@ impl Pad {
     }
 }
 
+/// Things VIctory can't work around, shown plainly at the top of the window.
+fn hard_blocker() -> Option<String> {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if !is_x86_feature_detected!("avx2") {
+            return Some("This CPU doesn't support AVX2, which VIctory needs, so VIctory can't run on this machine.".into());
+        }
+    }
+    None
+}
+
 // ---------- saved settings ----------
 
 /// Preferred spot: next to the exe. Fallback (e.g. exe sits somewhere read-only): %APPDATA%.
@@ -1154,6 +1174,7 @@ struct App {
     unimpl: u8,
     strict: bool,
     title_args: String,
+    banner: Option<String>,
     tools: Tools,
 }
 
@@ -1309,9 +1330,13 @@ impl App {
             strict: false,
             title_args: String::new(),
             tools: Tools::default(),
+            banner: None,
         };
         app.load_settings();
 
+        if let Some(b) = hard_blocker() {
+            app.banner = Some(b);
+        }
         // Startup: install anything missing automatically, then quietly check for VIctory updates.
         refresh_paths();
         let install = PathBuf::from(app.install_dir.trim());
@@ -1860,6 +1885,7 @@ impl eframe::App for App {
                 }
                 Msg::Behind(n) => self.behind = Some(n),
                 Msg::FxDir(p) => self.fidelityfx_dir = p,
+                Msg::Banner(s) => self.banner = Some(s),
                 Msg::Updating(t) => self.updating_launcher = t,
                 Msg::Detected(v) => {
                     // Only act if the user hasn't already skipped the screen.
@@ -2067,14 +2093,32 @@ impl eframe::App for App {
                     }
                     return;
                 }
+                let mut warn: Vec<String> = Vec::new();
+                if let Some(m) = &self.banner {
+                    warn.push(m.clone());
+                }
+                if !self.game_dir.trim().is_empty() && !Path::new(self.game_dir.trim()).is_dir() {
+                    warn.push("Your saved game folder isn't there anymore. Pick it again with Browse.".into());
+                }
+                for w in warn {
+                    glass(235).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(w).size(12.0).strong().color(Color32::from_rgb(255, 130, 130)));
+                    });
+                    ui.add_space(6.0);
+                }
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 glass(205).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("VIctory").size(28.0).strong().color(PINK));
                         ui.label(RichText::new("Launcher").size(28.0).strong().color(ORANGE));
+                        ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).size(12.0).color(Color32::from_rgb(210, 195, 235)));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.checkbox(&mut self.show_log, "Show log");
+                            if ui.button("Copy log").on_hover_text("Copy the whole log to the clipboard").clicked() {
+                                ctx.copy_text(self.log.join("\n"));
+                            }
                             let can = !self.busy;
                             if ui.add_enabled(can, egui::Button::new("Check updates")).clicked() {
                                 self.start(ctx, Job::CheckUpdates);

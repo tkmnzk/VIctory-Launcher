@@ -1,6 +1,6 @@
 [package]
 name = "victory-launcher"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 
 [dependencies]
@@ -15,3 +15,6 @@ windows-sys = { version = "0.59", features = ["Win32_UI_Input_XboxController"] }
 opt-level = "s"
 lto = true
 strip = true
+
+[build-dependencies]
+winres = "0.1"
