@@ -31,6 +31,7 @@ enum Msg {
     Updating(Option<String>),
     Banner(String),
     Offer(String, String),
+    SourceChecked(String, String, Result<bool, String>),
     Forks(Result<Vec<(String, String, u32)>, String>),
 }
 
@@ -47,6 +48,10 @@ impl Logger {
     }
     fn fx_dir(&self, p: String) {
         let _ = self.tx.send(Msg::FxDir(p));
+        self.ctx.request_repaint();
+    }
+    fn source_checked(&self, url: String, name: String, r: Result<bool, String>) {
+        let _ = self.tx.send(Msg::SourceChecked(url, name, r));
         self.ctx.request_repaint();
     }
     fn offer(&self, tag: String, url: String) {
@@ -263,12 +268,85 @@ fn ensure_prereqs(l: &Logger) -> Result<(), String> {
     Ok(())
 }
 
+/// VIctory's BCPack constant tables. The official repo tracks them; some forks don't, and the
+/// build can't compile without them. Pinned to one commit and checked by SHA-256 (same values
+/// as the DexNom setup script), so a moving branch can't change what gets built.
+const BCPACK_REL: [&str; 4] = ["crates", "victory-formats", "src", "bcpack-tables.bin"];
+const BCPACK_URL: &str = "https://raw.githubusercontent.com/Marvisak/VIctory/2849477415a46f5a079c85cf3e64a3dff32f713c/crates/victory-formats/src/bcpack-tables.bin";
+const BCPACK_SHA256: &str = "1F1D4760419202BB5672F0C428CE51E456B5D08FBAEC8F371D043FD94E01C36B";
+
+/// SHA-256 of a file via Windows' certutil, uppercase hex with no spaces.
+fn sha256_of(path: &Path) -> Option<String> {
+    let mut c = Command::new("certutil.exe");
+    c.args(["-hashfile", &path.to_string_lossy(), "SHA256"]).stdin(Stdio::null());
+    hide_window(&mut c);
+    let out = c.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .nth(1)
+        .map(|h| h.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_uppercase())
+}
+
+/// Makes sure bcpack-tables.bin is present and correct, downloading it from the official repo
+/// if the chosen source doesn't include it. Runs after every checkout, since switching sources
+/// removes it.
+fn ensure_bcpack(l: &Logger, dir: &Path) -> Result<(), String> {
+    let mut dest = dir.to_path_buf();
+    for part in BCPACK_REL {
+        dest.push(part);
+    }
+    if dest.is_file() && sha256_of(&dest).as_deref() == Some(BCPACK_SHA256) {
+        return Ok(());
+    }
+    l.log("This source doesn't include a verified bcpack-tables.bin. Downloading it from the official VIctory repo...");
+    if let Some(parent) = dest.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let d = dest.to_string_lossy().to_string();
+    let mut c = Command::new("curl.exe");
+    c.args(["-sL", "-f", "--max-time", "120", "-o", &d, BCPACK_URL])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    hide_window(&mut c);
+    let downloaded = c.status().map(|st| st.success()).unwrap_or(false);
+    if !downloaded || sha256_of(&dest).as_deref() != Some(BCPACK_SHA256) {
+        let _ = std::fs::remove_file(&dest);
+        return Err("Couldn't get a verified bcpack-tables.bin from the official repo. Check your internet connection and try again.".into());
+    }
+    l.log("bcpack-tables.bin downloaded and verified.");
+    Ok(())
+}
+
+/// The source's default branch (e.g. "main" or "master"), from the remote's HEAD.
+fn default_branch(dir: &Path) -> Option<String> {
+    let out = git_out(&["ls-remote", "--symref", "origin", "HEAD"], dir)?;
+    out.lines().find_map(|ln| {
+        ln.strip_prefix("ref: refs/heads/")
+            .and_then(|r| r.split_whitespace().next())
+            .map(String::from)
+    })
+}
+
 fn fetch_repo(l: &Logger, dir: &Path, repo: &str) -> Result<(), String> {
     l.log(format!("== Getting VIctory source from {repo} =="));
     if dir.join(".git").exists() {
+        // Point at the chosen source, fetch it, then check out its default branch. A fork's
+        // history can diverge from the official repo, so a plain fast-forward pull can't work
+        // for every source. This folder is build output the launcher owns, so local edits here
+        // are replaced.
         run(l, "git", &["remote", "set-url", "origin", repo], Some(dir), &[]);
-        if !run(l, "git", &["pull", "--ff-only"], Some(dir), &[]) {
-            return Err("git pull failed (local changes?).".into());
+        if !run(l, "git", &["fetch", "origin"], Some(dir), &[]) {
+            return Err("Couldn't reach that source. Check the link and your internet connection.".into());
+        }
+        let branch = default_branch(dir).unwrap_or_else(|| "main".to_string());
+        l.log(format!("Checking out {branch} from the source (local edits in this folder are replaced)."));
+        let start = format!("origin/{branch}");
+        if !run(l, "git", &["checkout", "-f", "-B", &branch, &start], Some(dir), &[]) {
+            return Err("git couldn't check out the source's branch.".into());
         }
     } else {
         let d = dir.to_string_lossy().to_string();
@@ -276,6 +354,10 @@ fn fetch_repo(l: &Logger, dir: &Path, repo: &str) -> Result<(), String> {
             return Err("git clone failed.".into());
         }
     }
+    if !dir.join("Cargo.toml").is_file() || !dir.join("crates").is_dir() {
+        return Err("This repo doesn't look like a VIctory source (no Cargo.toml or crates folder), so it can't be built. Pick a different source in Settings.".into());
+    }
+    ensure_bcpack(l, dir)?;
     Ok(())
 }
 
@@ -485,7 +567,9 @@ fn install_all(
 ) -> Result<(), String> {
     ensure_prereqs(l)?;
     fetch_repo(l, install, repo)?;
-    let _ = run(l, "cargo", &["xtask", "install-hooks"], Some(install), &[]); // non-fatal
+    if install.join("xtask").is_dir() {
+        let _ = run(l, "cargo", &["xtask", "install-hooks"], Some(install), &[]); // non-fatal
+    }
     write_config(l, install, game)?;
     build(l, install, diag)?;
     if series_s && fx_is_managed(fx) {
@@ -1267,6 +1351,10 @@ struct App {
     custom_link: String,
     custom_link_error: String,
     confirm_source: Option<(String, String)>,
+    setup_review: Option<SetupReview>,
+    runtimes: Vec<(String, String)>,
+    runtime_msg: String,
+    checkout_ok: bool,
     scripts_key: String,
     scripts: Vec<String>,
     fork_rows: Vec<(String, String, Option<u32>)>,
@@ -1436,6 +1524,10 @@ impl App {
             custom_link: String::new(),
             custom_link_error: String::new(),
             confirm_source: None,
+            setup_review: None,
+            runtimes: Vec::new(),
+            runtime_msg: String::new(),
+            checkout_ok: false,
             scripts_key: String::new(),
             scripts: Vec::new(),
             fork_rows: vec![("Marvisak/VIctory (official)".into(), REPO_URL.into(), None)],
@@ -1507,6 +1599,9 @@ impl App {
             self.dbg_force_diag, self.unimpl, self.strict, self.title_args
         ));
         out.push_str(&format!("victory_repo={}\n", self.victory_repo));
+        for (key, exe) in &self.runtimes {
+            out.push_str(&format!("runtime.{}={}\n", key, exe));
+        }
         out.push_str(&format!("ui_zoom={}\n", self.ui_zoom));
         for (d, v) in DBG.iter().zip(&self.dbg) {
             if !v.is_empty() {
@@ -1550,6 +1645,7 @@ impl App {
                                 self.victory_repo = v.to_string();
                             }
                         }
+                        _ if k.starts_with("runtime.") => self.runtimes.push((k[8..].to_string(), v.to_string())),
                         _ if k.starts_with("dbg.") => {
                             if let Some(i) = DBG.iter().position(|d| d.env == &k[4..]) {
                                 self.dbg[i] = v.to_string();
@@ -1596,6 +1692,36 @@ impl App {
     }
 
     fn start(&mut self, ctx: &egui::Context, job: Job) {
+        // A source with its own setup has its own program to start. Look for it automatically,
+        // then fall back to the setup review and the manual Browse in Settings.
+        if matches!(job, Job::Launch) && !is_official(&self.victory_repo) {
+            let url = self.victory_repo.clone();
+            let install = PathBuf::from(self.install_dir.trim());
+            if !checkout_matches(&install, &url) {
+                self.log.push("This folder doesn't have the selected source yet. Press Install / Update first.".into());
+                self.show_log = true;
+                return;
+            }
+            if !scan_scripts(&install).is_empty() {
+                let known = self
+                    .runtime_for(&url)
+                    .filter(|p| p.is_file())
+                    .or_else(|| find_runtime(&url));
+                match known {
+                    Some(exe) => {
+                        self.remember_runtime(&url, Some(exe.clone()));
+                        self.start_runtime(&exe);
+                    }
+                    None => {
+                        self.log.push("Couldn't find this source's program to start. Run the setup (Review and run setup), then press Launch again, or set the program in Settings with Browse.".into());
+                        self.show_log = true;
+                        self.open_setup_review();
+                        self.show_settings = true;
+                    }
+                }
+                return;
+            }
+        }
         if !matches!(job, Job::CheckUpdates | Job::Fidelity | Job::Tool(_)) && self.game_dir.trim().is_empty() {
             self.log.push("[!] Select your game directory first.".into());
             return;
@@ -1941,6 +2067,84 @@ impl App {
     }
 }
 
+/// Score for an exe name: "play" programs first, then anything VIctory-branded.
+fn name_score(p: &Path, repo: &str) -> i32 {
+    let n = p.file_name().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let mut s = 0;
+    if n.contains("play") {
+        s += 3;
+    }
+    if n.contains("victory") {
+        s += 2;
+    }
+    if !repo.is_empty() && n.contains(repo) {
+        s += 1;
+    }
+    s
+}
+
+/// Looks for the program a source's setup installed: exes at the top of per-user folders whose
+/// names contain the source's owner (e.g. %LOCALAPPDATA%\DexNom Runtime). Build output in the
+/// source folder isn't used, since it isn't configured to run on its own.
+fn find_runtime(url: &str) -> Option<PathBuf> {
+    let slug = repo_slug(url).to_lowercase();
+    let mut parts = slug.split('/');
+    let owner = parts.next().unwrap_or("").to_string();
+    let repo = parts.next().unwrap_or("").to_string();
+    if owner.is_empty() {
+        return None;
+    }
+    let is_exe = |p: &Path| p.is_file() && p.extension().map(|e| e.eq_ignore_ascii_case("exe")).unwrap_or(false);
+    let local = PathBuf::from(env::var("LOCALAPPDATA").ok()?);
+    let mut best: Option<(i32, PathBuf)> = None;
+    for d in std::fs::read_dir(&local).ok()?.flatten() {
+        let dn = d.file_name().to_string_lossy().to_lowercase();
+        if !dn.contains(&owner) || !d.path().is_dir() {
+            continue;
+        }
+        for f in std::fs::read_dir(d.path()).into_iter().flatten().flatten() {
+            let p = f.path();
+            if is_exe(&p) {
+                let score = name_score(&p, &repo);
+                if score > 0 && best.as_ref().map_or(true, |(b, _)| score > *b) {
+                    best = Some((score, p));
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// Checks whether a repo has VIctory's crates/victory-formats/src/bcpack.rs. Uses raw file
+/// hosting rather than the API, so GitHub's API rate limit can't block a real VIctory fork.
+/// Ok(false) = the file isn't there.
+fn verify_source(url: &str) -> Result<bool, String> {
+    let raw = format!(
+        "https://raw.githubusercontent.com/{}/HEAD/crates/victory-formats/src/bcpack.rs",
+        repo_slug(url)
+    );
+    let mut c = Command::new("curl.exe");
+    c.args(["-s", "-o", "NUL", "-w", "%{http_code}", "--max-time", "15", &raw]).stdin(Stdio::null());
+    hide_window(&mut c);
+    let out = c.output().map_err(|e| e.to_string())?;
+    match String::from_utf8_lossy(&out.stdout).trim() {
+        "200" => Ok(true),
+        "404" => Ok(false),
+        other => Err(format!("GitHub answered {}", if other.is_empty() { "nothing" } else { other })),
+    }
+}
+
+/// True when the install folder's checkout is the source currently selected in Settings.
+fn checkout_matches(install: &Path, url: &str) -> bool {
+    if !install.join(".git").exists() {
+        return false;
+    }
+    match git_out(&["config", "--get", "remote.origin.url"], install) {
+        Some(origin) => repo_slug(&origin).eq_ignore_ascii_case(&repo_slug(url)),
+        None => false,
+    }
+}
+
 /// True for the official VIctory repo (and anything that resolves to it).
 fn is_official(url: &str) -> bool {
     repo_slug(url).eq_ignore_ascii_case(&repo_slug(REPO_URL))
@@ -1962,7 +2166,8 @@ fn parse_custom_repo(input: &str) -> Option<String> {
     }
 }
 
-/// Setup-style scripts in a checked-out source folder. The launcher never runs these.
+/// Setup-style scripts in a checked-out source folder. These only run after the user reviews
+/// them and confirms in Run setup.
 fn setup_scripts(install: &Path) -> Vec<String> {
     let Ok(rd) = std::fs::read_dir(install) else { return Vec::new() };
     let mut v: Vec<String> = rd
@@ -1979,15 +2184,249 @@ fn setup_scripts(install: &Path) -> Vec<String> {
     v
 }
 
+/// Things a setup script can do that deserve a second look. Matched case-insensitively.
+const SETUP_HITS: [&str; 30] = [
+    "invoke-webrequest", "invoke-restmethod", "start-process", "remove-item", "copy-item",
+    "move-item", "set-content", "out-file", "writealltext", "new-item", "reg add", "reg delete",
+    "schtasks", "setx", "netsh", "winget", "curl", "wget", "git ", "cargo ", "-verb runas",
+    "http://", "https://", "install-", "choco", "pip ", "npm ", "invoke-expression", "iex ",
+    "powershell",
+];
+
+/// A setup review: what was read, what the scan found, and whether the user has agreed.
+struct SetupReview {
+    dir: PathBuf,
+    files: Vec<(String, String)>,
+    hits: Vec<(String, usize, String)>,
+    tools: Vec<(&'static str, bool)>,
+    ack: bool,
+}
+
+/// Every script file in a source folder, with its full text.
+fn scan_scripts(dir: &Path) -> Vec<(String, String)> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut names: Vec<String> = rd
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| {
+            let l = n.to_lowercase();
+            l.ends_with(".ps1") || l.ends_with(".cmd") || l.ends_with(".bat") || l.ends_with(".sh")
+        })
+        .collect();
+    names.sort();
+    names
+        .into_iter()
+        .filter_map(|n| std::fs::read(dir.join(&n)).ok().map(|b| (n, String::from_utf8_lossy(&b).to_string())))
+        .collect()
+}
+
+/// Lines in those scripts that match the keyword list.
+fn scan_hits(files: &[(String, String)]) -> Vec<(String, usize, String)> {
+    let mut out = Vec::new();
+    for (name, text) in files {
+        for (i, line) in text.lines().enumerate() {
+            let l = line.to_lowercase();
+            if SETUP_HITS.iter().any(|h| l.contains(h)) {
+                out.push((name.clone(), i + 1, line.trim().to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// Tools the setup will need, checked on this PC right now.
+fn tool_checks() -> Vec<(&'static str, bool)> {
+    refresh_paths();
+    vec![
+        ("git", works("git", &["--version"])),
+        ("cargo", works("cargo", &["--version"])),
+        ("MSVC build tools", have_msvc()),
+        ("winget", works("winget", &["--version"])),
+    ]
+}
+
 impl App {
+    fn open_setup_review(&mut self) {
+        let dir = PathBuf::from(self.install_dir.trim());
+        if !checkout_matches(&dir, &self.victory_repo) {
+            self.runtime_msg = "Your install folder still holds a different source. Press Install / Update to switch to this one first.".into();
+            return;
+        }
+        let files = scan_scripts(&dir);
+        let hits = scan_hits(&files);
+        self.setup_review = Some(SetupReview { dir, files, hits, tools: tool_checks(), ack: false });
+    }
+
+    fn runtime_for(&self, url: &str) -> Option<PathBuf> {
+        let key = repo_slug(url).to_lowercase();
+        self.runtimes.iter().find(|(k, _)| *k == key).map(|(_, v)| PathBuf::from(v))
+    }
+
+    fn remember_runtime(&mut self, url: &str, exe: Option<PathBuf>) {
+        let key = repo_slug(url).to_lowercase();
+        self.runtimes.retain(|(k, _)| *k != key);
+        if let Some(e) = exe {
+            self.runtimes.push((key, e.to_string_lossy().to_string()));
+        }
+    }
+
+    fn start_runtime(&mut self, exe: &Path) {
+        let dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
+        match Command::new(exe).current_dir(&dir).spawn() {
+            Ok(_) => self.log.push(format!("== Started {} ==", exe.display())),
+            Err(e) => self.log.push(format!("[FAIL] couldn't start {}: {e}", exe.display())),
+        }
+        self.show_log = true;
+    }
+
+    /// Runs Setup.cmd, but only if every script still matches what the user reviewed.
+    fn start_setup(&mut self, ctx: &egui::Context, dir: PathBuf, reviewed: Vec<(String, String)>) {
+        self.show_log = true;
+        self.busy = true;
+        let l = Logger { tx: self.tx.clone(), ctx: ctx.clone() };
+        thread::spawn(move || {
+            if scan_scripts(&dir) != reviewed {
+                l.log("[FAIL] The setup scripts changed after you reviewed them, so nothing was run. Open Review and run setup again.");
+                l.done(false);
+                return;
+            }
+            l.log("== Running Setup.cmd (the scripts you reviewed) ==");
+            let ok = run(&l, "cmd.exe", &["/c", "Setup.cmd"], Some(&dir), &[]);
+            l.log(if ok { "== Setup finished ==" } else { "== Setup reported an error. See the log. ==" });
+            l.done(ok);
+        });
+    }
+
+    fn setup_review_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let dim = Color32::from_rgb(210, 195, 235);
+        let warn = Color32::from_rgb(255, 130, 130);
+        let amber = Color32::from_rgb(255, 190, 110);
+        let busy = self.busy;
+        let mut close = false;
+        let mut run_now = false;
+        let Some(rv) = self.setup_review.as_mut() else { return };
+        glass(235).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            // The whole card scrolls, so the decision row at the bottom is always reachable.
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .id_salt("setup_review_scroll")
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Run setup?").size(24.0).strong().color(ORANGE));
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "Setup scripts can install software, download code, delete or change files, and change \
+                             settings on this PC. They came from the source you picked. The launcher didn't write \
+                             them and hasn't checked them.",
+                        )
+                        .size(12.0)
+                        .color(warn),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(format!("Folder: {}", rv.dir.display())).monospace().size(11.0));
+
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Tools on this PC").strong().color(PINK));
+                    ui.horizontal_wrapped(|ui| {
+                        for (name, ok) in &rv.tools {
+                            let mark = if *ok { "[ok]" } else { "[missing]" };
+                            ui.label(RichText::new(format!("{mark} {name}")).size(11.0).color(if *ok { dim } else { amber }));
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} script file(s) will be read. Open each one below to read the full text.",
+                            rv.files.len()
+                        ))
+                        .size(12.0)
+                        .color(dim),
+                    );
+                    ui.add_space(4.0);
+
+                    egui::CollapsingHeader::new(RichText::new(format!("Risky lines ({})", rv.hits.len())).strong().color(PINK))
+                        .id_salt("setup_risky")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            if rv.hits.is_empty() {
+                                ui.label(
+                                    RichText::new("Nothing matched the keyword check. That doesn't mean it's safe. Read the scripts.")
+                                        .size(11.0)
+                                        .color(amber),
+                                );
+                            }
+                            for (file, line, text) in &rv.hits {
+                                ui.label(RichText::new(format!("{file}:{line}  {text}")).monospace().size(11.0));
+                            }
+                        });
+
+                    ui.add_space(4.0);
+                    for (name, text) in &rv.files {
+                        let lines = text.lines().count();
+                        egui::CollapsingHeader::new(RichText::new(format!("{name}  ({lines} lines)")).strong().color(ORANGE))
+                            .id_salt(format!("setup-file-{name}"))
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .max_height(240.0)
+                                    .id_salt(format!("setup-text-{name}"))
+                                    .show(ui, |ui| {
+                                        let mut t = text.as_str();
+                                        ui.add(
+                                            egui::TextEdit::multiline(&mut t)
+                                                .font(egui::TextStyle::Monospace)
+                                                .desired_width(f32::INFINITY),
+                                        );
+                                    });
+                            });
+                    }
+
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Read the scripts above, then tick this box to enable Run setup.").size(11.0).color(dim));
+                    ui.checkbox(&mut rv.ack, "I've read these scripts and want to run them on this PC");
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(12.0, 8.0);
+                        if ui
+                            .add_enabled(rv.ack && !busy && !rv.files.is_empty(), big_button("Run setup", PINK, Color32::WHITE))
+                            .clicked()
+                        {
+                            run_now = true;
+                        }
+                        if ui.add(big_button("Cancel", PURPLE, Color32::WHITE)).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+        });
+        if close {
+            self.setup_review = None;
+        }
+        if run_now {
+            if let Some(rv) = self.setup_review.take() {
+                self.start_setup(ctx, rv.dir, rv.files);
+            }
+        }
+    }
+
     /// Official sources apply straight away; anything else needs a confirmation first.
-    fn request_source(&mut self, url: String, name: String) {
+    fn request_source(&mut self, ctx: &egui::Context, url: String, name: String) {
         if is_official(&url) {
             self.victory_repo = url;
             self.log.push(format!("Source set to {name}. Press Install / Update to build it."));
-        } else {
-            self.confirm_source = Some((url, name));
+            return;
         }
+        // Forks are checked on GitHub first, so a repo that isn't VIctory is never offered.
+        self.runtime_msg = format!("Checking {name}…");
+        let l = Logger { tx: self.tx.clone(), ctx: ctx.clone() };
+        thread::spawn(move || {
+            let r = verify_source(&url);
+            l.source_checked(url, name, r);
+        });
     }
 
     fn start_update(&mut self, ctx: &egui::Context, tag: String, url: String) {
@@ -2015,12 +2454,17 @@ impl App {
         let mut refresh = false;
         let mut pick: Option<(String, String)> = None;
         let mut link_clicked = false;
+        let saved_rt: Option<String> = self.runtime_for(&self.victory_repo).map(|p| p.to_string_lossy().to_string());
+        let mut rt_pick: Option<PathBuf> = None;
+        let mut rt_auto = false;
+        let mut rt_forget = false;
         let mut confirm_yes = false;
         let mut confirm_no = false;
         let install_dir = self.install_dir.trim().to_string();
         let scripts_key = format!("{}|{}", install_dir, self.victory_repo);
         if self.scripts_key != scripts_key {
-            self.scripts = if is_official(&self.victory_repo) {
+            self.checkout_ok = checkout_matches(Path::new(&install_dir), &self.victory_repo);
+            self.scripts = if is_official(&self.victory_repo) || !self.checkout_ok {
                 Vec::new()
             } else {
                 setup_scripts(Path::new(&install_dir))
@@ -2095,18 +2539,64 @@ impl App {
                     }
                 });
             }
+            if !is_official(&self.victory_repo) && !self.checkout_ok {
+                ui.label(
+                    RichText::new("Your install folder still holds a different source. Press Install / Update to switch to this one.")
+                        .size(11.0)
+                        .color(Color32::from_rgb(255, 190, 110)),
+                );
+            }
             if !scripts.is_empty() {
                 ui.label(
                     RichText::new(format!(
-                        "This source has its own setup script: {}. The launcher doesn't run it. Read it first, then run it yourself only if you trust it.",
+                        "This source has setup scripts: {}. Nothing runs until you open Review and run setup, read the scripts, and confirm.",
                         scripts.join(", ")
                     ))
                     .size(11.0)
                     .color(Color32::from_rgb(255, 190, 110)),
                 );
-                if ui.button("Open source folder").clicked() {
-                    let _ = Command::new("explorer").arg(&install_dir).spawn();
-                }
+                ui.add_space(6.0);
+                ui.columns(2, |cols| {
+                    // Left: the program this source starts.
+                    cols[0].label(RichText::new("Program to start").strong().color(ORANGE));
+                    cols[0].label(
+                        RichText::new(saved_rt.clone().unwrap_or_else(|| "Not found yet".to_string()))
+                            .monospace()
+                            .size(11.0)
+                            .color(dim),
+                    );
+                    cols[0].horizontal_wrapped(|ui| {
+                        if ui.add_enabled(!self.busy, egui::Button::new("Find automatically")).clicked() {
+                            rt_auto = true;
+                        }
+                        if ui.button("Browse").clicked() {
+                            if let Some(p) = rfd::FileDialog::new().add_filter("Program", &["exe"]).pick_file() {
+                                rt_pick = Some(p);
+                            }
+                        }
+                        if saved_rt.is_some() && ui.button("Forget").clicked() {
+                            rt_forget = true;
+                        }
+                    });
+                    if !self.runtime_msg.is_empty() {
+                        cols[0].label(RichText::new(&self.runtime_msg).size(11.0).color(dim));
+                    }
+
+                    // Right: the setup review and the source folder.
+                    cols[1].label(RichText::new("Setup").strong().color(ORANGE));
+                    cols[1].horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(!self.busy, egui::Button::new("Review and run setup"))
+                            .on_hover_text("Shows the scripts and what they touch. Nothing runs until you confirm.")
+                            .clicked()
+                        {
+                            self.open_setup_review();
+                        }
+                        if ui.button("Open source folder").clicked() {
+                            let _ = Command::new("explorer").arg(&install_dir).spawn();
+                        }
+                    });
+                });
             }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -2155,14 +2645,33 @@ impl App {
             self.fetch_forks(ctx);
         }
         if let Some((url, name)) = pick {
-            self.request_source(url, name);
+            self.request_source(ctx, url, name);
+        }
+        let url_now = self.victory_repo.clone();
+        if rt_auto {
+            self.runtime_msg = match find_runtime(&url_now) {
+                Some(p) => {
+                    let msg = format!("Found it: {}", p.display());
+                    self.remember_runtime(&url_now, Some(p));
+                    msg
+                }
+                None => "Couldn't find it automatically. Use Browse to pick the program.".into(),
+            };
+        }
+        if let Some(p) = rt_pick {
+            self.runtime_msg = format!("Set to {}", p.display());
+            self.remember_runtime(&url_now, Some(p));
+        }
+        if rt_forget {
+            self.runtime_msg = "Forgot the program to start for this source.".into();
+            self.remember_runtime(&url_now, None);
         }
         if link_clicked {
             match parse_custom_repo(&self.custom_link) {
                 Some(slug) => {
                     self.custom_link_error.clear();
                     let url = format!("https://github.com/{slug}.git");
-                    self.request_source(url, slug);
+                    self.request_source(ctx, url, slug);
                 }
                 None => {
                     self.custom_link_error =
@@ -2251,6 +2760,18 @@ impl eframe::App for App {
                 Msg::FxDir(p) => self.fidelityfx_dir = p,
                 Msg::Banner(s) => self.banner = Some(s),
                 Msg::Offer(t, u) => self.update_offer = Some((t, u)),
+                Msg::SourceChecked(url, name, r) => match r {
+                    Ok(true) => {
+                        self.confirm_source = Some((url, name));
+                        self.runtime_msg.clear();
+                    }
+                    Ok(false) => {
+                        self.runtime_msg = format!("{name} doesn't have VIctory's crates folder, so it can't be built. Pick another source.");
+                    }
+                    Err(e) => {
+                        self.runtime_msg = format!("Couldn't check {name} ({e}). Try again in a moment.");
+                    }
+                },
                 Msg::Forks(r) => {
                     let mut rows: Vec<(String, String, Option<u32>)> =
                         vec![("Marvisak/VIctory (official)".into(), REPO_URL.into(), None)];
@@ -2381,7 +2902,9 @@ impl eframe::App for App {
                                         .color(sub_col),
                                 );
                                 ui.add_space(10.0);
-                                ui.horizontal(|ui| {
+                                ui.add_space(12.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(12.0, 8.0);
                                     if ui.add(big_button("Update now", PINK, Color32::WHITE)).clicked() {
                                         act = 1;
                                     }
@@ -2530,7 +3053,11 @@ impl eframe::App for App {
                     return;
                 }
                 if self.show_settings {
-                    self.settings_card(ui, ctx);
+                    if self.setup_review.is_some() {
+                        self.setup_review_card(ui, ctx);
+                    } else {
+                        self.settings_card(ui, ctx);
+                    }
                     return;
                 }
                 let mut warn: Vec<String> = Vec::new();
