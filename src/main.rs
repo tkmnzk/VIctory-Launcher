@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const REPO_URL: &str = "https://github.com/Marvisak/VIctory.git";
@@ -28,6 +30,8 @@ enum Msg {
     Detected(Vec<(String, String)>),
     Updating(Option<String>),
     Banner(String),
+    Offer(String, String),
+    Forks(Result<Vec<(String, String, u32)>, String>),
 }
 
 #[derive(Clone)]
@@ -43,6 +47,14 @@ impl Logger {
     }
     fn fx_dir(&self, p: String) {
         let _ = self.tx.send(Msg::FxDir(p));
+        self.ctx.request_repaint();
+    }
+    fn offer(&self, tag: String, url: String) {
+        let _ = self.tx.send(Msg::Offer(tag, url));
+        self.ctx.request_repaint();
+    }
+    fn forks(&self, r: Result<Vec<(String, String, u32)>, String>) {
+        let _ = self.tx.send(Msg::Forks(r));
         self.ctx.request_repaint();
     }
     fn banner(&self, s: String) {
@@ -251,15 +263,16 @@ fn ensure_prereqs(l: &Logger) -> Result<(), String> {
     Ok(())
 }
 
-fn fetch_repo(l: &Logger, dir: &Path) -> Result<(), String> {
-    l.log("== Getting VIctory source ==");
+fn fetch_repo(l: &Logger, dir: &Path, repo: &str) -> Result<(), String> {
+    l.log(format!("== Getting VIctory source from {repo} =="));
     if dir.join(".git").exists() {
+        run(l, "git", &["remote", "set-url", "origin", repo], Some(dir), &[]);
         if !run(l, "git", &["pull", "--ff-only"], Some(dir), &[]) {
             return Err("git pull failed (local changes?).".into());
         }
     } else {
         let d = dir.to_string_lossy().to_string();
-        if !run(l, "git", &["clone", REPO_URL, &d], None, &[]) {
+        if !run(l, "git", &["clone", repo, &d], None, &[]) {
             return Err("git clone failed.".into());
         }
     }
@@ -468,9 +481,10 @@ fn install_all(
     diag: bool,
     series_s: bool,
     fx: &str,
+    repo: &str,
 ) -> Result<(), String> {
     ensure_prereqs(l)?;
-    fetch_repo(l, install)?;
+    fetch_repo(l, install, repo)?;
     let _ = run(l, "cargo", &["xtask", "install-hooks"], Some(install), &[]); // non-fatal
     write_config(l, install, game)?;
     build(l, install, diag)?;
@@ -495,6 +509,7 @@ struct RunOpts {
     unimpl: u8, // 0 = default, 1 = trap, 2 = zero
     strict: bool,
     title_args: String,
+    repo: String,
 }
 
 /// Splits a command line into arguments (spaces separate, "double quotes" group).
@@ -650,7 +665,7 @@ fn run_tool(l: &Logger, install: &Path, game: &Path, diag: bool, args: Vec<Strin
 }
 
 
-// ---------- launcher self-update (GitHub releases) ----------
+// ---------- launcher self-update + forks (GitHub) ----------
 
 fn parse_ver(s: &str) -> Option<(u32, u32, u32)> {
     let s = s.trim().trim_start_matches(|c| c == 'v' || c == 'V');
@@ -660,8 +675,7 @@ fn parse_ver(s: &str) -> Option<(u32, u32, u32)> {
     Some((it.next()??, it.next().flatten().unwrap_or(0), it.next().flatten().unwrap_or(0)))
 }
 
-/// Tiny JSON string-value finder (avoids pulling in a JSON crate). Returns the value and
-/// the index just past it, so it can be called again to find the next occurrence.
+/// Finds "key": "value" at or after `from`. Returns the value and the index just past it.
 fn json_str_after(text: &str, key: &str, from: usize) -> Option<(String, usize)> {
     let pat = format!("\"{key}\"");
     let i = text.get(from..)?.find(&pat)? + from + pat.len();
@@ -686,6 +700,15 @@ fn json_str_after(text: &str, key: &str, from: usize) -> Option<(String, usize)>
     None
 }
 
+/// Finds "key": 123 at or after `from`.
+fn json_num_after(text: &str, key: &str, from: usize) -> Option<u32> {
+    let pat = format!("\"{key}\"");
+    let i = text.get(from..)?.find(&pat)? + from + pat.len();
+    let rest = text[i..].trim_start().strip_prefix(':')?.trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
 /// Accepts "owner/repo" or a full github.com URL and returns "owner/repo".
 fn repo_slug(s: &str) -> String {
     let mut t = s.trim().trim_end_matches('/');
@@ -698,26 +721,31 @@ fn repo_slug(s: &str) -> String {
     t.trim_end_matches(".git").trim_matches('/').to_string()
 }
 
-fn latest_release(repo: &str) -> Option<(String, String)> {
-    let repo = repo_slug(repo);
-    if !repo.contains('/') {
-        return None;
-    }
-    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+/// One GitHub API call through curl.exe. None if offline, rate-limited or not found.
+fn gh_api(url: &str) -> Option<String> {
     let mut c = Command::new("curl.exe");
     c.args([
         "-sL", "-f", "--max-time", "15",
         "-H", "User-Agent: victory-launcher",
         "-H", "Accept: application/vnd.github+json",
-        &url,
+        url,
     ])
     .stdin(Stdio::null());
     hide_window(&mut c);
     let out = c.output().ok()?;
-    if !out.status.success() {
+    if out.status.success() {
+        Some(String::from_utf8_lossy(&out.stdout).to_string())
+    } else {
+        None
+    }
+}
+
+fn latest_release(repo: &str) -> Option<(String, String)> {
+    let repo = repo_slug(repo);
+    if !repo.contains('/') {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let text = gh_api(&format!("https://api.github.com/repos/{repo}/releases/latest"))?;
     let (tag, _) = json_str_after(&text, "tag_name", 0)?;
     let want = format!("/{EXE_ASSET}");
     let mut pos = 0;
@@ -730,55 +758,109 @@ fn latest_release(repo: &str) -> Option<(String, String)> {
     None
 }
 
-/// Checks GitHub for a newer launcher release. If there is one, downloads it, swaps the exe
-/// and restarts into it (never returns in that case). Ok(false) = nothing to do.
-fn self_update(l: &Logger) -> Result<bool, String> {
+/// Looks for a newer launcher release. Only checks; never downloads anything.
+fn check_release() -> Option<(String, String)> {
     if UPDATE_REPO.trim().is_empty() {
-        return Ok(false);
+        return None;
     }
-    let exe = env::current_exe().map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_file(exe.with_extension("old")); // leftover from the last update
-    let Some((tag, url)) = latest_release(UPDATE_REPO.trim()) else {
-        return Ok(false); // offline / no release yet: stay quiet
-    };
-    let (Some(remote), Some(local)) = (parse_ver(&tag), parse_ver(env!("CARGO_PKG_VERSION"))) else {
-        return Ok(false);
-    };
-    if remote <= local {
-        return Ok(false);
+    let (tag, url) = latest_release(UPDATE_REPO.trim())?;
+    let remote = parse_ver(&tag)?;
+    let local = parse_ver(env!("CARGO_PKG_VERSION"))?;
+    if remote > local {
+        Some((tag, url))
+    } else {
+        None
     }
-    // Loop guard: if we already installed this tag once, don't do it again (e.g. the release
-    // was tagged higher than the version baked into the exe).
-    let marker = exe.with_file_name("victory-launcher.updated");
-    if std::fs::read_to_string(&marker).map(|t| t.trim() == tag).unwrap_or(false) {
-        return Ok(false);
-    }
+}
 
-    l.updating(Some(tag.clone()));
-    l.log(format!("Updating launcher to {tag}..."));
+/// Downloads the release exe, swaps it in and restarts. Can be cancelled while downloading.
+/// Never returns on success (it exits after starting the new copy).
+fn apply_update(l: &Logger, tag: &str, url: &str, cancel: &AtomicBool) -> Result<(), String> {
+    let exe = env::current_exe().map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(exe.with_extension("old")); // left over from the last update
+    l.updating(Some(tag.to_string()));
+    l.log(format!("Downloading launcher {tag}..."));
+
     let tmp = exe.with_extension("new");
     let tmp_s = tmp.to_string_lossy().to_string();
-    if !run(l, "curl.exe", &["-sL", "-f", "--max-time", "300", "-o", &tmp_s, &url], None, &[]) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err("download failed".into());
+    let mut c = Command::new("curl.exe");
+    c.args(["-sL", "-f", "--max-time", "300", "-o", &tmp_s, url])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    hide_window(&mut c);
+    let mut child = c.spawn().map_err(|e| format!("couldn't start curl.exe ({e})"))?;
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("Update cancelled. You're still on v{}.", env!("CARGO_PKG_VERSION")));
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                if !st.success() {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err("Download failed (offline?). You're still on the current version.".into());
+                }
+                break;
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(150)),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e.to_string());
+            }
+        }
     }
+
     let data = std::fs::read(&tmp).map_err(|e| e.to_string())?;
     if data.len() < 500_000 || !data.starts_with(b"MZ") {
         let _ = std::fs::remove_file(&tmp);
-        return Err("downloaded file doesn't look like a Windows exe".into());
+        return Err("Downloaded file doesn't look like a Windows exe. Nothing was changed.".into());
     }
     drop(data);
 
     let old = exe.with_extension("old");
     let _ = std::fs::remove_file(&old);
-    std::fs::rename(&exe, &old).map_err(|e| format!("can't move the running exe ({e}); is it in a read-only folder?"))?;
+    std::fs::rename(&exe, &old)
+        .map_err(|e| format!("can't move the running exe ({e}); is it in a read-only folder?"))?;
     if let Err(e) = std::fs::rename(&tmp, &exe) {
         let _ = std::fs::rename(&old, &exe); // roll back
         return Err(format!("can't put the new exe in place ({e})"));
     }
-    let _ = std::fs::write(&marker, &tag);
-    Command::new(&exe).spawn().map_err(|e| format!("updated, but couldn't restart ({e}); open it again"))?;
+    Command::new(&exe)
+        .spawn()
+        .map_err(|e| format!("updated, but couldn't restart ({e}); open it again"))?;
     std::process::exit(0);
+}
+
+/// Parses GitHub's fork list into (full_name, clone_url, stars).
+fn parse_forks(text: &str) -> Vec<(String, String, u32)> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while let Some((name, next)) = json_str_after(text, "full_name", pos) {
+        let clone = json_str_after(text, "clone_url", next).map(|x| x.0);
+        let stars = json_num_after(text, "stargazers_count", next);
+        if let (Some(c), Some(s)) = (clone, stars) {
+            out.push((name, c, s));
+        }
+        pos = next;
+    }
+    out
+}
+
+/// Forks of the official VIctory repo, most stars first.
+fn list_forks() -> Result<Vec<(String, String, u32)>, String> {
+    let slug = repo_slug(REPO_URL);
+    let url = format!("https://api.github.com/repos/{slug}/forks?sort=stargazers&per_page=100");
+    let text = gh_api(&url).ok_or("Couldn't reach GitHub for the fork list (offline, or GitHub's rate limit).")?;
+    let mut v = parse_forks(&text);
+    v.sort_by(|a, b| b.2.cmp(&a.2));
+    if v.is_empty() {
+        Err("No forks found.".into())
+    } else {
+        Ok(v)
+    }
 }
 
 // ---------- first-launch game finder ----------
@@ -1175,6 +1257,13 @@ struct App {
     strict: bool,
     title_args: String,
     banner: Option<String>,
+    update_offer: Option<(String, String)>,
+    update_cancel: Arc<AtomicBool>,
+    show_settings: bool,
+    forks: Option<Result<Vec<(String, String, u32)>, String>>,
+    forks_loading: bool,
+    victory_repo: String,
+    ui_zoom: f32,
     tools: Tools,
 }
 
@@ -1331,6 +1420,13 @@ impl App {
             title_args: String::new(),
             tools: Tools::default(),
             banner: None,
+            update_offer: None,
+            update_cancel: Arc::new(AtomicBool::new(false)),
+            show_settings: false,
+            forks: None,
+            forks_loading: false,
+            victory_repo: REPO_URL.to_string(),
+            ui_zoom: 1.0,
         };
         app.load_settings();
 
@@ -1360,9 +1456,8 @@ impl App {
             });
         }
         thread::spawn(move || {
-            if let Err(e) = self_update(&l) {
-                l.updating(None);
-                l.log(format!("[warn] launcher update failed: {e}"));
+            if let Some((tag, url)) = check_release() {
+                l.offer(tag, url);
             }
             if prereqs_missing() {
                 l.started();
@@ -1399,6 +1494,8 @@ impl App {
             "force_diag={}\nunimpl={}\nstrict={}\ntitle_args={}\n",
             self.dbg_force_diag, self.unimpl, self.strict, self.title_args
         ));
+        out.push_str(&format!("victory_repo={}\n", self.victory_repo));
+        out.push_str(&format!("ui_zoom={}\n", self.ui_zoom));
         for (d, v) in DBG.iter().zip(&self.dbg) {
             if !v.is_empty() {
                 out.push_str(&format!("dbg.{}={}\n", d.env, v));
@@ -1435,6 +1532,12 @@ impl App {
                         "unimpl" => self.unimpl = v.parse().unwrap_or(0).min(2),
                         "strict" => self.strict = v == "true",
                         "title_args" => self.title_args = v.to_string(),
+                        "ui_zoom" => self.ui_zoom = v.parse::<f32>().unwrap_or(1.0).clamp(0.6, 1.8),
+                        "victory_repo" => {
+                            if !v.is_empty() {
+                                self.victory_repo = v.to_string();
+                            }
+                        }
                         _ if k.starts_with("dbg.") => {
                             if let Some(i) = DBG.iter().position(|d| d.env == &k[4..]) {
                                 self.dbg[i] = v.to_string();
@@ -1496,7 +1599,7 @@ impl App {
         let log_env = self.dbg_value("VICTORY_LOG");
         thread::spawn(move || {
             let r = match job {
-                Job::Install => install_all(&l, &install, &game, diag, opts.series_s, &opts.fx),
+                Job::Install => install_all(&l, &install, &game, diag, opts.series_s, &opts.fx, &opts.repo),
                 Job::Launch => launch(&l, &install, &game, &title, &opts),
                 Job::Recompile => {
                     // The README's recipe: translate every shader into the cache, then the pipelines.
@@ -1556,6 +1659,7 @@ impl App {
             unimpl: self.unimpl,
             strict: self.strict,
             title_args: self.title_args.clone(),
+            repo: self.victory_repo.clone(),
         }
     }
 
@@ -1825,6 +1929,124 @@ impl App {
     }
 }
 
+impl App {
+    fn start_update(&mut self, ctx: &egui::Context, tag: String, url: String) {
+        self.update_offer = None;
+        self.update_cancel.store(false, Ordering::SeqCst);
+        let l = Logger { tx: self.tx.clone(), ctx: ctx.clone() };
+        let cancel = self.update_cancel.clone();
+        thread::spawn(move || {
+            if let Err(e) = apply_update(&l, &tag, &url, &cancel) {
+                l.updating(None);
+                l.log(e);
+            }
+        });
+    }
+
+    fn fetch_forks(&mut self, ctx: &egui::Context) {
+        self.forks_loading = true;
+        let l = Logger { tx: self.tx.clone(), ctx: ctx.clone() };
+        thread::spawn(move || l.forks(list_forks()));
+    }
+
+    fn settings_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let dim = Color32::from_rgb(210, 195, 235);
+        let mut back = false;
+        let mut refresh = false;
+        let mut pick: Option<(String, String)> = None;
+        glass(215).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Settings").size(26.0).strong().color(PINK));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Back").clicked() {
+                        back = true;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("UI size").strong().color(ORANGE));
+                ui.add(egui::Slider::new(&mut self.ui_zoom, 0.7..=1.6).show_value(true));
+                if ui.button("Reset").clicked() {
+                    self.ui_zoom = 1.0;
+                }
+            });
+            ui.label(
+                RichText::new("If the window looks too big or small on a monitor, change this. You can also drag the window edges to resize it.")
+                    .size(11.0)
+                    .color(dim),
+            );
+            ui.add_space(6.0);
+            ui.label(RichText::new("VIctory source").strong().color(ORANGE));
+            ui.label(RichText::new(format!("Using: {}", self.victory_repo)).monospace().size(11.0));
+            ui.label(
+                RichText::new(
+                    "Forks are other people's copies of VIctory. Installing one downloads and builds its code on \
+                     your PC, and that build runs it. Only use a fork you trust. The launcher can't vet them.",
+                )
+                .size(11.0)
+                .color(Color32::from_rgb(255, 190, 110)),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Forks, most stars first").strong().color(PINK));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add_enabled(!self.forks_loading, egui::Button::new("Refresh")).clicked() {
+                        refresh = true;
+                    }
+                });
+            });
+            egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, false]).show(ui, |ui| {
+                let mut rows: Vec<(String, String, Option<u32>)> =
+                    vec![("Marvisak/VIctory (official)".into(), REPO_URL.into(), None)];
+                if let Some(Ok(list)) = &self.forks {
+                    for (n, u, st) in list {
+                        rows.push((n.clone(), u.clone(), Some(*st)));
+                    }
+                }
+                for (name, url, stars) in &rows {
+                    let in_use = *url == self.victory_repo;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(name).monospace().size(11.0));
+                        if let Some(st) = stars {
+                            ui.label(RichText::new(format!("★ {st}")).size(11.0).color(ORANGE));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if in_use {
+                                ui.label(RichText::new("in use").size(11.0).color(dim));
+                            } else if ui.add_enabled(!self.busy, egui::Button::new("Use")).clicked() {
+                                pick = Some((url.clone(), name.clone()));
+                            }
+                        });
+                    });
+                }
+                if self.forks_loading {
+                    ui.label(RichText::new("Loading forks…").size(11.0).color(dim));
+                } else if let Some(Err(e)) = &self.forks {
+                    ui.label(RichText::new(e).size(11.0).color(Color32::from_rgb(255, 130, 130)));
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Pressing Use only picks the source. Press Install / Update to build it.")
+                    .size(11.0)
+                    .color(dim),
+            );
+        });
+        if back {
+            self.show_settings = false;
+        }
+        if refresh {
+            self.fetch_forks(ctx);
+        }
+        if let Some((url, name)) = pick {
+            self.victory_repo = url;
+            self.log.push(format!("Source set to {name}. Press Install / Update to build it."));
+        }
+    }
+}
+
 impl eframe::App for App {
     /// Turns the Xbox controller into keyboard presses egui already understands:
     /// D-pad / left stick = move focus, A = press, B = unfocus.
@@ -1886,6 +2108,11 @@ impl eframe::App for App {
                 Msg::Behind(n) => self.behind = Some(n),
                 Msg::FxDir(p) => self.fidelityfx_dir = p,
                 Msg::Banner(s) => self.banner = Some(s),
+                Msg::Offer(t, u) => self.update_offer = Some((t, u)),
+                Msg::Forks(r) => {
+                    self.forks = Some(r);
+                    self.forks_loading = false;
+                }
                 Msg::Updating(t) => self.updating_launcher = t,
                 Msg::Detected(v) => {
                     // Only act if the user hasn't already skipped the screen.
@@ -1925,10 +2152,22 @@ impl eframe::App for App {
 
         // Background art, painted first so everything else sits on top.
         let screen = ctx.screen_rect();
+        // UI size (Settings): handy if a monitor's scaling makes everything look too big.
+        if (ctx.zoom_factor() - self.ui_zoom).abs() > 0.001 {
+            ctx.set_zoom_factor(self.ui_zoom);
+        }
+        let log_h = (screen.height() * 0.16).clamp(70.0, 220.0);
+        let aspect = screen.width() / screen.height().max(1.0);
+        let uv = if aspect >= 1.0 {
+            let h = 1.0 / aspect;
+            egui::Rect::from_min_max(egui::pos2(0.0, (1.0 - h) / 2.0), egui::pos2(1.0, (1.0 + h) / 2.0))
+        } else {
+            egui::Rect::from_min_max(egui::pos2((1.0 - aspect) / 2.0, 0.0), egui::pos2((1.0 + aspect) / 2.0, 1.0))
+        };
         ctx.layer_painter(egui::LayerId::background()).image(
             self.bg.id(),
             screen,
-            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            uv,
             Color32::WHITE,
         );
 
@@ -1941,8 +2180,8 @@ impl eframe::App for App {
                         ui.set_width(ui.available_width());
                         egui::ScrollArea::vertical()
                             .stick_to_bottom(true)
-                            .max_height(90.0)
-                            .min_scrolled_height(90.0)
+                            .max_height(log_h)
+                            .min_scrolled_height(log_h)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 for line in &self.log {
@@ -1971,6 +2210,45 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().inner_margin(12))
             .show(ctx, |ui| {
+                if self.updating_launcher.is_none() && self.update_offer.is_some() {
+                    let (tag, url) = self.update_offer.clone().unwrap_or_default();
+                    let sub_col = Color32::from_rgb(210, 195, 235);
+                    let mut act = 0u8;
+                    ui.add_space((ui.available_height() * 0.1).clamp(16.0, 80.0));
+                    ui.vertical_centered(|ui| {
+                        glass(225).show(ui, |ui| {
+                            ui.set_width((ui.available_width() - 30.0).clamp(220.0, 440.0));
+                            ui.vertical_centered(|ui| {
+                                ui.label(RichText::new("Update available").size(24.0).strong().color(ORANGE));
+                                ui.label(
+                                    RichText::new(format!("Version {tag} is out. You're on v{}.", env!("CARGO_PKG_VERSION")))
+                                        .size(13.0)
+                                        .color(sub_col),
+                                );
+                                ui.label(
+                                    RichText::new("Nothing changes unless you press Update now. The launcher restarts when it's done.")
+                                        .size(11.0)
+                                        .color(sub_col),
+                                );
+                                ui.add_space(10.0);
+                                ui.horizontal(|ui| {
+                                    if ui.add(big_button("Update now", PINK, Color32::WHITE)).clicked() {
+                                        act = 1;
+                                    }
+                                    if ui.add(big_button("Not now", PURPLE, Color32::WHITE)).clicked() {
+                                        act = 2;
+                                    }
+                                });
+                            });
+                        });
+                    });
+                    match act {
+                        1 => self.start_update(ctx, tag, url),
+                        2 => self.update_offer = None,
+                        _ => {}
+                    }
+                    return;
+                }
                 if self.installing_tools || self.updating_launcher.is_some() {
                     // Splash: nothing clickable, just tell people what's going on.
                     let last = self.log.last().cloned().unwrap_or_default();
@@ -1985,10 +2263,10 @@ impl eframe::App for App {
                             "First-time setup. This can take a few minutes, and Windows may ask for permission.".to_string(),
                         ),
                     };
-                    ui.add_space(70.0);
+                    ui.add_space((ui.available_height() * 0.1).clamp(16.0, 80.0));
                     ui.vertical_centered(|ui| {
                         glass(225).show(ui, |ui| {
-                            ui.set_width(400.0);
+                            ui.set_width((ui.available_width() - 30.0).clamp(220.0, 400.0));
                             ui.vertical_centered(|ui| {
                                 ui.add(egui::Spinner::new().size(40.0).color(PINK));
                                 ui.add_space(8.0);
@@ -2000,6 +2278,12 @@ impl eframe::App for App {
                                 );
                                 ui.add_space(6.0);
                                 ui.label(RichText::new(last).monospace().size(11.0).weak());
+                                if self.updating_launcher.is_some() {
+                                    ui.add_space(6.0);
+                                    if ui.add(big_button("Cancel", PURPLE, Color32::WHITE)).clicked() {
+                                        self.update_cancel.store(true, Ordering::SeqCst);
+                                    }
+                                }
                             });
                         });
                     });
@@ -2019,10 +2303,10 @@ impl eframe::App for App {
                         _ => None,
                     };
                     let sub_col = Color32::from_rgb(210, 195, 235);
-                    ui.add_space(70.0);
+                    ui.add_space((ui.available_height() * 0.1).clamp(16.0, 80.0));
                     ui.vertical_centered(|ui| {
                         glass(225).show(ui, |ui| {
-                            ui.set_width(470.0);
+                            ui.set_width((ui.available_width() - 30.0).clamp(220.0, 470.0));
                             ui.vertical_centered(|ui| match &self.detect {
                                 Detect::Scanning => {
                                     ui.add(egui::Spinner::new().size(40.0).color(PINK));
@@ -2093,6 +2377,10 @@ impl eframe::App for App {
                     }
                     return;
                 }
+                if self.show_settings {
+                    self.settings_card(ui, ctx);
+                    return;
+                }
                 let mut warn: Vec<String> = Vec::new();
                 if let Some(m) = &self.banner {
                     warn.push(m.clone());
@@ -2116,6 +2404,12 @@ impl eframe::App for App {
                         ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).size(12.0).color(Color32::from_rgb(210, 195, 235)));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.checkbox(&mut self.show_log, "Show log");
+                            if ui.button("Settings").clicked() {
+                                self.show_settings = !self.show_settings;
+                                if self.show_settings && self.forks.is_none() && !self.forks_loading {
+                                    self.fetch_forks(ctx);
+                                }
+                            }
                             if ui.button("Copy log").on_hover_text("Copy the whole log to the clipboard").clicked() {
                                 ctx.copy_text(self.log.join("\n"));
                             }
@@ -2229,9 +2523,9 @@ fn main() -> eframe::Result {
     let (w, h) = (icon.width(), icon.height());
     let viewport = egui::ViewportBuilder::default()
         .with_title("VIctory Launcher")
-        .with_inner_size([600.0, 600.0])
-        .with_resizable(false)
-        .with_maximize_button(false)
+        .with_inner_size([680.0, 510.0])
+        .with_resizable(true)
+        .with_min_inner_size([680.0, 510.0])
         .with_icon(egui::IconData { rgba: icon.into_raw(), width: w, height: h });
     let opts = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native("VIctory Launcher", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
@@ -2304,6 +2598,15 @@ mod tests {
             assert!(!d.help.is_empty());
         }
         assert_eq!(DBG.len(), 25);
+    }
+
+    #[test]
+    fn fork_list() {
+        let text = "[{\"full_name\":\"a/b\",\"owner\":{\"login\":\"a\",\"html_url\":\"x\"},\"clone_url\":\"https://github.com/a/b.git\",\"stargazers_count\":5},{\"full_name\":\"c/d\",\"clone_url\":\"https://github.com/c/d.git\",\"stargazers_count\":12}]";
+        let v = parse_forks(text);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0], ("a/b".to_string(), "https://github.com/a/b.git".to_string(), 5));
+        assert_eq!(v[1].2, 12);
     }
 
     #[test]
