@@ -1264,6 +1264,12 @@ struct App {
     forks_loading: bool,
     victory_repo: String,
     ui_zoom: f32,
+    custom_link: String,
+    custom_link_error: String,
+    confirm_source: Option<(String, String)>,
+    scripts_key: String,
+    scripts: Vec<String>,
+    fork_rows: Vec<(String, String, Option<u32>)>,
     tools: Tools,
 }
 
@@ -1427,6 +1433,12 @@ impl App {
             forks_loading: false,
             victory_repo: REPO_URL.to_string(),
             ui_zoom: 1.0,
+            custom_link: String::new(),
+            custom_link_error: String::new(),
+            confirm_source: None,
+            scripts_key: String::new(),
+            scripts: Vec::new(),
+            fork_rows: vec![("Marvisak/VIctory (official)".into(), REPO_URL.into(), None)],
         };
         app.load_settings();
 
@@ -1929,7 +1941,55 @@ impl App {
     }
 }
 
+/// True for the official VIctory repo (and anything that resolves to it).
+fn is_official(url: &str) -> bool {
+    repo_slug(url).eq_ignore_ascii_case(&repo_slug(REPO_URL))
+}
+
+/// Accepts "owner/repo" or https://github.com/owner/repo. GitHub owners can't contain dots,
+/// which rejects other hosts like "gitlab.com/owner/repo".
+fn parse_custom_repo(input: &str) -> Option<String> {
+    let slug = repo_slug(input);
+    let parts: Vec<&str> = slug.split('/').collect();
+    if parts.len() != 2 || parts[0].contains('.') {
+        return None;
+    }
+    let ok = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.');
+    if ok(parts[0]) && ok(parts[1]) {
+        Some(slug)
+    } else {
+        None
+    }
+}
+
+/// Setup-style scripts in a checked-out source folder. The launcher never runs these.
+fn setup_scripts(install: &Path) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(install) else { return Vec::new() };
+    let mut v: Vec<String> = rd
+        .flatten()
+        .filter_map(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            let l = n.to_lowercase();
+            let script = l.ends_with(".ps1") || l.ends_with(".cmd") || l.ends_with(".bat") || l.ends_with(".sh");
+            let setupish = l.starts_with("setup") || l.starts_with("install");
+            (script && setupish).then_some(n)
+        })
+        .collect();
+    v.sort();
+    v
+}
+
 impl App {
+    /// Official sources apply straight away; anything else needs a confirmation first.
+    fn request_source(&mut self, url: String, name: String) {
+        if is_official(&url) {
+            self.victory_repo = url;
+            self.log.push(format!("Source set to {name}. Press Install / Update to build it."));
+        } else {
+            self.confirm_source = Some((url, name));
+        }
+    }
+
     fn start_update(&mut self, ctx: &egui::Context, tag: String, url: String) {
         self.update_offer = None;
         self.update_cancel.store(false, Ordering::SeqCst);
@@ -1954,6 +2014,20 @@ impl App {
         let mut back = false;
         let mut refresh = false;
         let mut pick: Option<(String, String)> = None;
+        let mut link_clicked = false;
+        let mut confirm_yes = false;
+        let mut confirm_no = false;
+        let install_dir = self.install_dir.trim().to_string();
+        let scripts_key = format!("{}|{}", install_dir, self.victory_repo);
+        if self.scripts_key != scripts_key {
+            self.scripts = if is_official(&self.victory_repo) {
+                Vec::new()
+            } else {
+                setup_scripts(Path::new(&install_dir))
+            };
+            self.scripts_key = scripts_key;
+        }
+        let scripts = self.scripts.clone();
         glass(215).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -1990,6 +2064,52 @@ impl App {
             );
             ui.add_space(6.0);
             ui.horizontal(|ui| {
+                ui.label(RichText::new("Custom link").size(11.0).color(dim));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.custom_link)
+                        .desired_width(300.0)
+                        .hint_text("https://github.com/owner/repo"),
+                );
+                if ui.add_enabled(!self.busy, egui::Button::new("Use link")).clicked() {
+                    link_clicked = true;
+                }
+            });
+            if !self.custom_link_error.is_empty() {
+                ui.label(RichText::new(&self.custom_link_error).size(11.0).color(Color32::from_rgb(255, 130, 130)));
+            }
+            if let Some((_, name)) = &self.confirm_source {
+                ui.label(
+                    RichText::new(format!(
+                        "Use {name}? Its code will be downloaded, built and run on your PC. Nothing about it has been checked."
+                    ))
+                    .size(11.0)
+                    .strong()
+                    .color(Color32::from_rgb(255, 130, 130)),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Yes, use it").clicked() {
+                        confirm_yes = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        confirm_no = true;
+                    }
+                });
+            }
+            if !scripts.is_empty() {
+                ui.label(
+                    RichText::new(format!(
+                        "This source has its own setup script: {}. The launcher doesn't run it. Read it first, then run it yourself only if you trust it.",
+                        scripts.join(", ")
+                    ))
+                    .size(11.0)
+                    .color(Color32::from_rgb(255, 190, 110)),
+                );
+                if ui.button("Open source folder").clicked() {
+                    let _ = Command::new("explorer").arg(&install_dir).spawn();
+                }
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
                 ui.label(RichText::new("Forks, most stars first").strong().color(PINK));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.add_enabled(!self.forks_loading, egui::Button::new("Refresh")).clicked() {
@@ -1998,14 +2118,7 @@ impl App {
                 });
             });
             egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, false]).show(ui, |ui| {
-                let mut rows: Vec<(String, String, Option<u32>)> =
-                    vec![("Marvisak/VIctory (official)".into(), REPO_URL.into(), None)];
-                if let Some(Ok(list)) = &self.forks {
-                    for (n, u, st) in list {
-                        rows.push((n.clone(), u.clone(), Some(*st)));
-                    }
-                }
-                for (name, url, stars) in &rows {
+                for (name, url, stars) in &self.fork_rows {
                     let in_use = *url == self.victory_repo;
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(name).monospace().size(11.0));
@@ -2038,11 +2151,33 @@ impl App {
             self.show_settings = false;
         }
         if refresh {
+            self.scripts_key.clear();
             self.fetch_forks(ctx);
         }
         if let Some((url, name)) = pick {
-            self.victory_repo = url;
-            self.log.push(format!("Source set to {name}. Press Install / Update to build it."));
+            self.request_source(url, name);
+        }
+        if link_clicked {
+            match parse_custom_repo(&self.custom_link) {
+                Some(slug) => {
+                    self.custom_link_error.clear();
+                    let url = format!("https://github.com/{slug}.git");
+                    self.request_source(url, slug);
+                }
+                None => {
+                    self.custom_link_error =
+                        "That doesn't look like a GitHub repo. Use owner/repo or https://github.com/owner/repo.".into();
+                }
+            }
+        }
+        if confirm_yes {
+            if let Some((url, name)) = self.confirm_source.take() {
+                self.victory_repo = url;
+                self.log.push(format!("Source set to {name}. Press Install / Update to build it."));
+            }
+        }
+        if confirm_no {
+            self.confirm_source = None;
         }
     }
 }
@@ -2094,7 +2229,14 @@ impl eframe::App for App {
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         // Keep polling the controller: quick when one is connected, lazy when not.
-        let ms = if self.pad.slot.is_some() { 33 } else { 400 };
+        let focused = ctx.input(|i| i.focused);
+        let ms = if !focused {
+            1000 // not in front: the controller is ignored anyway
+        } else if self.pad.slot.is_some() {
+            33 // connected pad: keep input responsive
+        } else {
+            200 // looking for a pad
+        };
         ctx.request_repaint_after(Duration::from_millis(ms));
 
         while let Ok(m) = self.rx.try_recv() {
@@ -2110,6 +2252,14 @@ impl eframe::App for App {
                 Msg::Banner(s) => self.banner = Some(s),
                 Msg::Offer(t, u) => self.update_offer = Some((t, u)),
                 Msg::Forks(r) => {
+                    let mut rows: Vec<(String, String, Option<u32>)> =
+                        vec![("Marvisak/VIctory (official)".into(), REPO_URL.into(), None)];
+                    if let Ok(list) = &r {
+                        for (n, u, st) in list {
+                            rows.push((n.clone(), u.clone(), Some(*st)));
+                        }
+                    }
+                    self.fork_rows = rows;
                     self.forks = Some(r);
                     self.forks_loading = false;
                 }
@@ -2321,27 +2471,29 @@ impl eframe::App for App {
                                 Detect::Confirm { .. } => {
                                     if let Some(((folder, exe), n, i)) = &cur {
                                         ui.label(RichText::new("Found your game?").size(24.0).strong().color(ORANGE));
-                                        ui.add_space(4.0);
+                                        ui.add_space(10.0);
                                         ui.label(RichText::new("Folder").size(11.0).color(sub_col));
                                         ui.label(RichText::new(folder.as_str()).monospace().size(11.0));
-                                        ui.add_space(2.0);
+                                        ui.add_space(8.0);
                                         ui.label(RichText::new("Game exe").size(11.0).color(sub_col));
                                         let exe_txt = if exe.is_empty() { "(not found, you can pick it next)" } else { exe.as_str() };
                                         ui.label(RichText::new(exe_txt).monospace().size(11.0));
-                                        ui.add_space(10.0);
-                                        ui.horizontal(|ui| {
+                                        ui.add_space(14.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
                                             if ui.add(big_button("Proceed", PINK, Color32::WHITE)).clicked() {
                                                 act = Act::Proceed;
                                             }
                                             if ui.add(big_button("Not it? Enter manually", PURPLE, Color32::WHITE)).clicked() {
                                                 act = Act::Manual;
                                             }
+                                            if *n > 1 {
+                                                let label = format!("Next match ({}/{})", i + 1, n);
+                                                if ui.add(big_button(&label, PURPLE, Color32::WHITE)).clicked() {
+                                                    act = Act::Next;
+                                                }
+                                            }
                                         });
-                                        if *n > 1
-                                            && ui.button(format!("Next match ({}/{})", i + 1, n)).clicked()
-                                        {
-                                            act = Act::Next;
-                                        }
                                     }
                                 }
                                 Detect::NotFound => {
@@ -2406,6 +2558,7 @@ impl eframe::App for App {
                             ui.checkbox(&mut self.show_log, "Show log");
                             if ui.button("Settings").clicked() {
                                 self.show_settings = !self.show_settings;
+                self.scripts_key.clear();
                                 if self.show_settings && self.forks.is_none() && !self.forks_loading {
                                     self.fetch_forks(ctx);
                                 }
@@ -2607,6 +2760,19 @@ mod tests {
         assert_eq!(v.len(), 2);
         assert_eq!(v[0], ("a/b".to_string(), "https://github.com/a/b.git".to_string(), 5));
         assert_eq!(v[1].2, 12);
+    }
+
+    #[test]
+    fn custom_links() {
+        assert_eq!(parse_custom_repo("owner/repo"), Some("owner/repo".into()));
+        assert_eq!(parse_custom_repo("https://github.com/owner/repo.git"), Some("owner/repo".into()));
+        assert_eq!(parse_custom_repo("github.com/a-b/c_d.e/"), Some("a-b/c_d.e".into()));
+        assert_eq!(parse_custom_repo("https://gitlab.com/owner/repo"), None);
+        assert_eq!(parse_custom_repo("gitlab.com/owner/repo"), None);
+        assert_eq!(parse_custom_repo("justaword"), None);
+        assert_eq!(parse_custom_repo("a/b/c"), None);
+        assert!(is_official("https://github.com/Marvisak/VIctory.git"));
+        assert!(!is_official("https://github.com/DexNom/VIctory.git"));
     }
 
     #[test]
