@@ -58,14 +58,6 @@ cargo build --release
 
 The exe is at `target\release\victory-launcher.exe`. The build embeds `assets/icon.ico` into the exe through `build.rs`, so keep that file and `build.rs` in place. The background in `assets/bg.jpg` is a generic placeholder. Replace it with your own (1024x1024) if you like.
 
-## Releasing an update (for the maintainer)
-
-The launcher checks the latest GitHub Release on every startup. To publish an update:
-
-1. Raise `version` in `Cargo.toml` (for example `1.3.2`).
-2. `cargo build --release`.
-3. Create a new Release with a matching tag (`v1.3.2`) and attach the exe, named exactly `victory-launcher.exe`.
-
 The release must be a normal release, not a draft or pre-release, or the launcher won't see it. Launchers older than 1.2 can't update themselves and need the exe downloaded by hand.
 
 The repo is set in the `UPDATE_REPO` constant near the top of `src/main.rs` (`owner/repo` or the full GitHub URL both work). Keep two-factor authentication on for the account that owns this repo, because anyone who controls the releases controls what users' launchers download.
